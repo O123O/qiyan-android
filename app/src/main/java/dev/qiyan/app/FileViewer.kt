@@ -36,18 +36,52 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 
 internal data class FileTarget(val key: String, val mapping: String, val file: Destination.File) {
     fun session(client: Client) = client.sessions.find { it.key == key && it.mapping == mapping }
 }
 
-internal class Viewer(val client: Client) {
+internal class Viewer(val client: Client, val chat: Session) {
+    var relayed by mutableStateOf<FileTarget?>(null)
+    private val locks = Array(16) { Mutex() }
+
+    private fun lock(target: FileTarget) = locks[target.hashCode() and 15]
+
+    var lastRefresh by mutableStateOf<FileTarget?>(null, neverEqualPolicy())
+        private set
+
+    // Both the sender and reply can reference the same image. Recheck the cache
+    // under a shared lock before taking one of the two download slots.
+    suspend fun thumbnail(target: FileTarget, session: Session): Bitmap? =
+        lock(target).withLock {
+            images.get(target)
+                ?: slots.withPermit {
+                    (client.preview(session, target.file.path, true) as? FileResult.Ready)
+                        ?.bitmap
+                        ?.also {
+                            images.put(target, it)
+                        }
+                }
+        }
+
+    suspend fun refresh(target: FileTarget, ready: FileResult.Ready) {
+        if (ready.bitmap == null) return
+        val thumbnail =
+            withContext(Dispatchers.Default) { decodeImage(ready.bytes, true) } ?: return
+        lock(target).withLock {
+            images.put(target, thumbnail)
+            lastRefresh = target
+        }
+    }
+
     var current by mutableStateOf<FileTarget?>(null)
     var web by mutableStateOf<Destination.Web?>(null)
     var entering by mutableStateOf(false)
-    val slots = Semaphore(2)
+    private val slots = Semaphore(2)
     val images =
         object : LruCache<FileTarget, Bitmap>(8 * 1024 * 1024) {
             override fun sizeOf(key: FileTarget, value: Bitmap) = value.allocationByteCount
@@ -57,8 +91,12 @@ internal class Viewer(val client: Client) {
         when (destination) {
             is Destination.Web -> web = destination
             is Destination.File ->
-                if (!client.readOnly)
-                    current = FileTarget(session.key, session.mapping, destination)
+                if (!client.readOnly) {
+                    val target = FileTarget(session.key, session.mapping, destination)
+                    // Relayed messages carry only a nickname. It may now point
+                    // at a different project than the one that wrote the reply.
+                    if (session.key != chat.key) relayed = target else current = target
+                }
         }
     }
 }
@@ -101,6 +139,33 @@ internal fun FileActions(viewer: Viewer, session: Session) {
         )
     }
     if (viewer.client.readOnly) return
+    viewer.relayed?.let { target ->
+        val active = target.session(viewer.client)
+        if (active == null) LaunchedEffect(target) { viewer.relayed = null }
+        else
+            AlertDialog(
+                onDismissRequest = { viewer.relayed = null },
+                title = { Text("Open in ${active.title}?") },
+                text = {
+                    Text(
+                        "This reply came from a worker. Its project may have changed. Open ${target.file.name} in the current project?"
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            viewer.relayed = null
+                            viewer.current = target
+                        }
+                    ) {
+                        Text("Open")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { viewer.relayed = null }) { Text("Cancel") }
+                },
+            )
+    }
     if (viewer.entering) {
         var path by remember { mutableStateOf("") }
         val file = destination(path.trim()) as? Destination.File
@@ -158,7 +223,9 @@ internal fun References(viewer: Viewer, session: Session, body: String) {
     var inline = 0
     for (ref in refs) {
         if (ref is Destination.File && viewer.client.readOnly) continue
-        if (ref is Destination.File && ref.isImage && inline++ < 4) {
+        if (
+            ref is Destination.File && ref.isImage && session.key == viewer.chat.key && inline++ < 4
+        ) {
             val target = FileTarget(session.key, session.mapping, ref)
             key(target) { InlineImage(viewer, target, session) }
         } else {
@@ -181,22 +248,21 @@ private fun InlineImage(viewer: Viewer, target: FileTarget, session: Session) {
     var image by remember { mutableStateOf(viewer.images.get(target)) }
     var failed by remember { mutableStateOf(false) }
     val online = viewer.client.online
+    val refresh = viewer.lastRefresh
+    if (refresh == target)
+        SideEffect {
+            viewer.images.get(target)?.let {
+                image = it
+                failed = false
+            }
+        }
     LaunchedEffect(owner, online) {
         if (!online || image != null || failed) return@LaunchedEffect
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            // Fast scrolling should not start a request for every prefetched row.
             delay(220)
-            viewer.slots.withPermit {
-                if (image != null || failed) return@withPermit
-                val bitmap =
-                    viewer.images.get(target)
-                        ?: (viewer.client.preview(session, target.file.path, true)
-                                as? FileResult.Ready)
-                            ?.bitmap
-                if (bitmap != null) {
-                    viewer.images.put(target, bitmap)
-                    image = bitmap
-                } else failed = true
+            if (image == null && !failed) {
+                image = viewer.thumbnail(target, session)
+                failed = image == null
             }
         }
     }
@@ -248,7 +314,11 @@ private fun FileDialog(viewer: Viewer, target: FileTarget, session: Session) {
     val owner = LocalLifecycleOwner.current
     LaunchedEffect(attempt, owner) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            if (result == null) result = viewer.client.preview(session, target.file.path, false)
+            if (result == null) {
+                val loaded = viewer.client.preview(session, target.file.path, false)
+                result = loaded
+                if (loaded is FileResult.Ready) viewer.refresh(target, loaded)
+            }
         }
     }
     Dialog(

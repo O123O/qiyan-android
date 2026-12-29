@@ -24,6 +24,14 @@ class FileLinksTest {
     }
 
     @Test
+    fun uploadStoreCanHaveAHiddenParent() {
+        val path = "/home/example/.qiyan-bot/data/web-uploads/1700000000000-abc123-sample.png"
+        assertEquals(listOf(Destination.File(path)), destinations(path))
+        assertNull(destination("/home/example/.hidden"))
+        assertNull(destination("/home/example/../image.png"))
+    }
+
+    @Test
     fun invalidSchemesAndTraversalStayInert() {
         for (raw in
             listOf(

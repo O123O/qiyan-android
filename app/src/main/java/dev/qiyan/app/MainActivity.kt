@@ -626,7 +626,7 @@ private fun GoalDialog(client: Client, s: Session, close: () -> Unit) {
 @Composable
 private fun Chat(client: Client, s: Session) {
     BackHandler { client.select(null) }
-    val viewer = remember(client, s.key, s.mapping, client.readOnly) { Viewer(client) }
+    val viewer = remember(client, s.key, s.mapping, client.readOnly) { Viewer(client, s) }
     FileActions(viewer, s)
     var goal by remember { mutableStateOf(false) }
     var stop by remember(s.turn) { mutableStateOf(false) }
@@ -1067,12 +1067,30 @@ private fun Bubble(row: Row, s: Session, client: Client, viewer: Viewer) {
 @Composable
 private fun CopyMessage(body: String) {
     val clipboard = LocalClipboard.current
+    val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf(false) }
     IconButton(
         onClick = {
             scope.launch {
-                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("QiYan", body)))
+                try {
+                    val data = ClipData.newPlainText("QiYan", body)
+                    data.description.extras =
+                        android.os.PersistableBundle().apply {
+                            putBoolean("android.content.extra.IS_SENSITIVE", true)
+                        }
+                    clipboard.setClipEntry(ClipEntry(data))
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    android.widget.Toast.makeText(
+                            context,
+                            "Could not copy. Select a shorter passage.",
+                            android.widget.Toast.LENGTH_SHORT,
+                        )
+                        .show()
+                    return@launch
+                }
                 copied = true
                 kotlinx.coroutines.delay(1600)
                 copied = false

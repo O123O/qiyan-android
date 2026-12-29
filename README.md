@@ -57,7 +57,7 @@ The Web UI goes idle when hidden, unfocused or unused for two minutes. You can l
 
 - Long-press text to select a passage. Use **Show message source** on an agent reply for exact Markdown or to select across blocks. **Copy message** copies the entire original message. Swipe wide tables, code blocks and display equations sideways.
 - Common LaTeX math renders offline. Use `$...$` or `\(...\)` inline and `$$...$$` or `\[...\]` for display math. Large or unsupported formulas may appear as source.
-- With control access and an updated server, tap a file reference or use **Preview file** to enter a worker project path. Recent uploads also work in assistant chat. Recognized project image references show thumbnails. Tap to zoom. The app never downloads external images automatically. Confirm web links to open them in Android's browser or associated app.
+- With control access and an updated server, tap a file reference or use **Preview file** to enter a worker project path. Recent uploads also work in assistant chat. Recognized project image references show thumbnails. Tap to zoom. Links from a relayed worker reply ask for confirmation before opening that worker’s current project. The app never downloads external images automatically. Confirm web links to open them in Android's browser or associated app.
 - Text previews show up to 128 KiB. Markdown has a source toggle. PDFs open a page at a time on Android 9 and newer. On earlier versions use **Save a copy**. The same action saves complete files, including supported office documents and archives, to a location you choose. Binary previews are limited to 4 MiB or the server limit, whichever is lower.
 
 ## Build

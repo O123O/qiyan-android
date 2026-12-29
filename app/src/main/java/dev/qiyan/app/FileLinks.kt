@@ -47,7 +47,10 @@ internal fun destination(raw: String, explicit: Boolean = true): Destination? {
             path.endsWith('/') ||
             controls.containsMatchIn(path) ||
             path.contains(':') ||
-            path.split('/').any { it.startsWith(".") }
+            path.substringAfterLast('/').startsWith(".") ||
+            path.split('/').any {
+                it == ".." || it == "." || (!path.startsWith('/') && it.startsWith("."))
+            }
     )
         return null
     if (!explicit && path.substringAfterLast('.', "").lowercase() !in suffixes) return null

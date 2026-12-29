@@ -267,6 +267,7 @@ class Client(private val app: QiYanApp, val route: String) {
         }
     }
 
+    private var previewBytes = false
     var supportsPresence by mutableStateOf(false)
         private set
 
@@ -425,6 +426,7 @@ class Client(private val app: QiYanApp, val route: String) {
                     reject("This server does not support protocol v1.")
                     return
                 }
+                previewBytes = e.optBoolean("previewBytes")
                 supportsPresence = e.optBoolean("presence")
                 alerts.connected()
                 if (pushAvailable && (push.enabled || push.needsRemoval())) syncPush()
@@ -645,12 +647,22 @@ class Client(private val app: QiYanApp, val route: String) {
                 sessions.any { session.matches(it) }
         val ended = FileResult.Failed("Conversation unavailable.")
         if (!online || !valid()) return ended
-        val body = JSONObject().put("path", path).put("mappingId", session.mapping)
+        val endpoint = "/api/v1/conversations/${session.key}/preview"
+        val bytes = previewBytes
         val request =
-            request("/api/v1/conversations/${session.key}/preview")
-                .post(body.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-        val result = http.newCall(request).readFile(thumbnail)
+            if (bytes) {
+                request(
+                        "$endpoint?path=${Uri.encode(path)}&mappingId=${Uri.encode(session.mapping)}"
+                    )
+                    .build()
+            } else {
+                // Negotiate once on connection. Never retry a denied read on another route.
+                val body = JSONObject().put("path", path).put("mappingId", session.mapping)
+                request(endpoint)
+                    .post(body.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+            }
+        val result = http.newCall(request).readFile(thumbnail, bytes)
         return if (valid()) result else ended
     }
 
