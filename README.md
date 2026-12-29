@@ -17,20 +17,28 @@ The same APK works with every compatible QiYan server. You can pair without a Go
 1. Run a [QiYan server with Linked devices](https://github.com/O123O/qiyan-bot/blob/main/docs/development/client-api-running.md). Sign into the Web UI at an HTTPS origin the phone can reach. Keep the listener private. Upgrading from 0.2 clears the app's saved Web UI token on launch. Pair again using the new server.
 2. In the Web UI open **Linked devices** and choose **Link a phone**. In the app tap **Scan QR code** or use **Enter pairing code** with the copied invitation. It expires after 60 seconds. Confirm the server address. Allow access to local addresses on Android 17 when needed.
 3. Compare the code on both screens. If it matches, choose **Read only** or **Chat & worker controls** in the browser and approve within two minutes. Control access lets the phone instruct agents, upload files, change goals and interrupt work.
-4. Open QiYan for assistant chat or select a project session. Use `@nickname message` from the assistant to address a worker. The target button controls project goals. The square stops current work. Trace appears for Cursor and Pi sessions.
+4. Choose a name and color for this server or keep the defaults. Open QiYan for assistant chat or select a project session. Use `@nickname message` from the assistant to address a worker. The target button controls project goals. The square stops current work. Trace appears for Cursor and Pi sessions.
 5. Use **Linked devices** to revoke one phone or all phones. Access expires after 90 days without signing in. **Disconnect** in the app removes local keys and tries to unlink the device on the server. Revoke it in the browser if the phone was offline.
 
 For USB development, keep the server on loopback and run `adb reverse tcp:9520 tcp:9520`. Open `http://127.0.0.1:9520` in the browser and pair as above. Substitute the actual listener port if necessary. Plain HTTP is limited to loopback.
+
+## Use several servers
+
+Tap the colored server name on **Conversations** and choose **Link another server**. Pair with the next server through its Web UI. Use the same menu to switch, check connection status or edit a name and color with the pencil. Names and colors stay on this phone. An existing 0.4 pairing appears as **Server 1**.
+
+Each server has its own access, chats, drafts, muted conversations, quiet hours and push preferences. Switching preserves in-memory drafts while the app or monitor is running. A server that loses its connection retries independently. You can keep using the others. **Disconnect** only removes the selected server. **Require unlock** and **Background monitoring** apply to all servers.
+
+For simultaneous Google push, update all servers to support notification routing and configure the same Firebase Android app on each. Enable push separately for each server. If they use different Firebase apps, choose one for push and use background monitoring for the others. When several servers are linked, QiYan ignores older pushes without a server identifier.
 
 ## Notifications and privacy
 
 Open the sliders on Conversations and choose **Enable notifications**. Task completion, failure and permission denials appear in Android notifications. Tap an alert to open its chat. QiYan currently auto-declines blocked permissions, so there is no pending approval to accept.
 
-- **Google push alerts** lets a disconnected phone receive a generic notification without a persistent connection. Google receives the installation ID, a random event ID and delivery metadata. Open QiYan to reconnect over your private network.
+- **Google push alerts** lets a disconnected phone receive a generic notification without a persistent connection. Google receives the installation ID, a random ID for this pairing, a random event ID and delivery metadata. Servers sharing a Firebase Android app can recognize the same installation ID. Open QiYan to reconnect over your private network.
 - **Rich notifications** adds the worker name, status and up to 160 characters of the last completed reply, including an ellipsis for long replies. Tap a detailed notification to open that conversation. The switch works with live alerts and Google push. Push details are encrypted for your phone before they go to Google. Enable this only if you are comfortable showing excerpts in Android notifications. Other apps with notification access can read displayed content. The app hides previews when the device is locked at delivery or **Require unlock** is enabled.
 - Enable **Background monitoring** for a persistent notification with current task status. The app keeps its VPN or HTTPS connection open after the activity closes. This costs battery. Tap **Stop monitoring** to end the service.
 - Recent alerts can catch up after a network interruption. Force-stopping the app, device restrictions, network loss or a server restart can delay or prevent delivery.
-- On Android 12 and up with control access, reply to a task alert or stop a single identified running task from the monitor. These actions require device unlock. Use **Quiet hours**, individual conversation switches and Android's notification settings to control interruptions.
+- On Android 12 and up with control access, reply to a task alert or stop a single identified running task from the monitor when only one server is linked. These actions require device unlock. Use **Quiet hours**, individual conversation switches and Android's notification settings to control interruptions.
 - On Android 11 and up with a secure screen lock, **Require unlock** gates the app behind biometrics or the device credential. It hides names in notifications and disables quick actions. The optional home screen widget shows task counts while connected.
 - Use **+** to choose an image or document. Confirm the upload before its server path is added to the draft. The limit is 32 MiB or the server limit, whichever is lower. A remote worker may not have access to the server's local files.
 
@@ -54,15 +62,17 @@ The optimized preview uses the local debug signing key. Reuse the same key for i
 Use a disposable emulator. The test changes local app settings and disconnects the app. The fixture runs the real HTTP and WebSocket server with a synthetic registry, message records, worker events and control handlers. It requires no bot credentials. Run the following from the sibling server checkout with Node 24 or newer and its dependencies installed.
 
 ```sh
-node --import tsx tests/client-api/fixture-server.ts
+QIYAN_TEST_SECOND_SERVER=1 node --import tsx tests/client-api/fixture-server.ts
 ```
 
 In a second terminal inside this project, with just the test emulator connected, run
 
 ```sh
 adb reverse tcp:18765 tcp:18765
+adb reverse tcp:18766 tcp:18766
 ./gradlew connectedDebugAndroidTest
 adb reverse --remove tcp:18765
+adb reverse --remove tcp:18766
 ```
 
-Stop the fixture with Ctrl+C. The instrumentation flow covers pairing, fingerprint confirmation, revocation, read-only enforcement, Keystore identity and reconnect, session search, paging, draft preservation through activity recreation, sending, streamed replies, notification delivery, inline replies, monitoring, quiet hours, muting, an image upload, traces, setting a goal, assistant chat and sign-out. The receiver test injects a synthetic event locally. To check live delivery, use a test project and paired phone, enable Google push, turn monitoring off, close the app and trigger a task completion. Check for a generic alert by default. With rich notifications enabled, repeat while the phone is unlocked and verify a long test reply ends in an ellipsis. JVM tests cover invitation parsing, notifications, the reducer and shared examples. See [design and limits](docs/design.md).
+Stop the fixture with Ctrl+C. The instrumentation flow covers pairing, fingerprint confirmation, revocation, read-only enforcement, Keystore identity and reconnect, session search, paging, draft preservation through activity recreation, sending, streamed replies, notification delivery, inline replies, monitoring, quiet hours, muting, an image upload, traces, setting a goal, assistant chat and sign-out. The second flow pairs two servers with the same worker name, switches between them, checks independent drafts and alerts, opens a notification and revokes one pairing. The receiver test injects a synthetic event locally. To check live delivery, use a test project and paired phone, enable Google push, turn monitoring off, close the app and trigger a task completion. Check for a generic alert by default. With rich notifications enabled, repeat while the phone is unlocked and verify a long test reply ends in an ellipsis. JVM tests cover invitation parsing, notifications, the reducer and shared examples. See [design and limits](docs/design.md).

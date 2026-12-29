@@ -21,17 +21,24 @@ internal const val CLOUD_ID = 55
 // Serialize registration and teardown across activity and service lifetimes.
 internal val registrationWorker = Executors.newSingleThreadExecutor()
 
-private fun Context.cloud() = getSharedPreferences("cloud", Context.MODE_PRIVATE)
+private fun Context.cloud(route: String) = prefs("cloud", route)
+
+private fun Context.options(route: String) =
+    cloud(route).config(Credentials(this, route).identity()?.id)
+
+private fun Context.activePush() =
+    hosts.routes.mapNotNull { route -> options(route)?.let { route to it } }
 
 fun Context.restoreCloud() {
-    val prefs = cloud()
-    if (!prefs.getBoolean("optIn", false)) return
-    val config = prefs.config(Credentials(this).identity()?.id)
-    if (config == null || runCatching { config.initialize(this) }.isFailure) {
-        // Never reuse an unbound registration from a project-specific build.
-        prefs.edit {
-            clear()
-            putBoolean("remove", true)
+    for (route in hosts.routes) {
+        val prefs = cloud(route)
+        if (!prefs.getBoolean("optIn", false)) continue
+        val config = options(route)
+        if (config == null || runCatching { config.initialize(this) }.isFailure) {
+            prefs.edit {
+                clear()
+                putBoolean("remove", true)
+            }
         }
     }
 }
@@ -47,9 +54,9 @@ private fun stopFirebase() {
     current.delete()
 }
 
-class Push(private val app: Application) {
-    private val prefs = app.cloud()
-    var config by mutableStateOf(prefs.config(Credentials(app).identity()?.id))
+class Push(private val app: QiYanApp, private val route: String) {
+    private val prefs = app.cloud(route)
+    var config by mutableStateOf(prefs.config(Credentials(app, route).identity()?.id))
         private set
 
     var enabled by mutableStateOf(config != null)
@@ -69,7 +76,12 @@ class Push(private val app: Application) {
 
     fun start() {
         val options = config ?: return
-        val device = Credentials(app).identity()?.id ?: return
+        if (app.activePush().any { (other, value) -> other != route && !options.sameApp(value) }) {
+            message =
+                "Push is active for a different Firebase project. Turn it off there first, or use background monitoring."
+            return
+        }
+        val device = Credentials(app, route).identity()?.id ?: return
         if (!app.canNotify()) return
         val attempt = UUID.randomUUID().toString()
         enabled = true
@@ -92,8 +104,8 @@ class Push(private val app: Application) {
             }
             android.os.Handler(app.mainLooper).post {
                 if (prefs.getString("attempt", null) == attempt) {
-                    result.fold({ registered(app, it, attempt) }) {
-                        val active = (app as QiYanApp).current?.push ?: this
+                    result.fold({ registered(app, route, it, attempt) }) {
+                        val active = app.client(route)?.push ?: this
                         active.stop()
                         active.message =
                             "Registration failed. Check server settings, Google Play services and network access."
@@ -111,13 +123,13 @@ class Push(private val app: Application) {
             clear()
             putBoolean("remove", true)
         }
-        val vault = Credentials(app)
+        val vault = Credentials(app, route)
         vault.identity()?.let { vault.delete(it.alertAlias()) }
         val manager = app.getSystemService(NotificationManager::class.java)
         manager.activeNotifications
-            .filter { it.id == CLOUD_ID }
+            .filter { it.id == CLOUD_ID && it.tag?.startsWith("$route/") == true }
             .forEach { manager.cancel(it.tag, it.id) }
-        if (wasEnabled) registrationWorker.execute { stopFirebase() }
+        if (wasEnabled && app.activePush().isEmpty()) registrationWorker.execute { stopFirebase() }
     }
 
     fun disconnect() {
@@ -140,46 +152,69 @@ class Push(private val app: Application) {
 
 // Only the current pairing can publish a registration. An old callback may arrive
 // after a user turned push off or completed a new pairing in the same process.
-private fun registered(context: Context, fid: String, attempt: String) {
-    val prefs = context.cloud()
+private fun registered(context: Context, route: String, fid: String, attempt: String) {
+    val prefs = context.cloud(route)
     if (
         prefs.getString("attempt", null) != attempt ||
-            prefs.config(Credentials(context).identity()?.id) == null
+            prefs.config(Credentials(context, route).identity()?.id) == null
     )
         return
     if (prefs.getString("fid", null) == fid) return
     prefs.edit { putString("fid", fid) }
-    (context.applicationContext as QiYanApp).current?.syncPush()
+    context.hosts.client(route)?.syncPush()
 }
 
 class PushService : FirebaseMessagingService() {
     override fun onRegistered(installationId: String) {
-        val attempt = cloud().getString("attempt", null) ?: return
+        val attempts =
+            activePush().mapNotNull { (route, _) ->
+                cloud(route).getString("attempt", null)?.let { route to it }
+            }
+        if (attempts.isEmpty()) return
         registrationWorker.execute {
-            if (cloud().getString("attempt", null) != attempt) return@execute
             val actual = runCatching {
                 Tasks.await(FirebaseInstallations.getInstance().id, 30, TimeUnit.SECONDS)
             }.getOrNull()
             if (actual == installationId)
-                android.os.Handler(mainLooper).post { registered(this, installationId, attempt) }
+                android.os.Handler(mainLooper).post {
+                    for ((route, attempt) in attempts) registered(
+                        this,
+                        route,
+                        installationId,
+                        attempt,
+                    )
+                }
         }
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
-        val config = cloud().config(Credentials(this).identity()?.id) ?: return
+        val route = resolvePushRoute(this, message.data) ?: return
+        val config = options(route) ?: return
         if (message.from != config.senderId) return
-        showCloudAlert(this, message.data)
+        showCloudAlert(this, message.data, route)
     }
 }
 
-fun showCloudAlert(context: Context, data: Map<String, String>) {
-    val prefs = context.cloud()
-    val identity = Credentials(context).identity() ?: return
+internal fun resolvePushRoute(context: Context, data: Map<String, String>): String? {
+    val routes = context.hosts.routes
+    val route = data["route"]
+    // An old sender is safe to disambiguate only with one saved pairing.
+    return if (route == null) routes.singleOrNull() else route.takeIf { it in routes }
+}
+
+fun showCloudAlert(
+    context: Context,
+    data: Map<String, String>,
+    source: String? = resolvePushRoute(context, data),
+) {
+    val route = source ?: return
+    val prefs = context.cloud(route)
+    val identity = Credentials(context, route).identity() ?: return
     if (!prefs.getBoolean("optIn", false) || !context.canNotify()) return
     val event = data["event"] ?: return
     if (runCatching { UUID.fromString(event).toString() }.getOrNull() != event) return
-    val settings = context.getSharedPreferences("alerts", Context.MODE_PRIVATE)
-    if (settings.getString("cursor", null) == event || !markFirst(context, event)) return
+    val settings = context.prefs("alerts", route)
+    if (settings.getString("cursor", null) == event || !markFirst(context, event, route)) return
     if (
         settings.getBoolean("quiet", false) &&
             quietNow(
@@ -199,30 +234,40 @@ fun showCloudAlert(context: Context, data: Map<String, String>) {
     val visible =
         detail != null &&
             settings.getBoolean("previews", false) &&
-            !settings.getBoolean("lock", false) &&
+            !context.hosts.locked &&
             !context.getSystemService(KeyguardManager::class.java).isDeviceLocked
-    if (!prefs.getBoolean("optIn", false) || identity != Credentials(context).identity()) return
+    if (!prefs.getBoolean("optIn", false) || identity != Credentials(context, route).identity())
+        return
     if (visible) {
         val alert =
             genericAlert(context)
-                .setContentIntent(openChat(context, detail.key))
+                .setColor(swatches[context.hosts.tint(route)].toInt())
+                .setContentIntent(openChat(context, detail.key, route))
                 .setCategory(Notification.CATEGORY_MESSAGE)
                 .details(
                     context,
-                    detail.title,
+                    context.serverTitle(route, detail.title),
                     requireNotNull(alertStatus(detail.kind)),
                     detail.reply,
                 )
                 .build()
-        manager.notify(detail.key, CLOUD_ID, alert)
+        manager.notify("$route/${detail.key}", CLOUD_ID, alert)
     } else {
-        manager.notify(CLOUD_ID, genericAlert(context).build())
+        val builder = genericAlert(context).setContentIntent(openChat(context, null, route))
+        if (
+            !context.hosts.locked &&
+                !context.getSystemService(KeyguardManager::class.java).isDeviceLocked
+        )
+            builder
+                .setContentTitle(context.serverTitle(route, "QiYan"))
+                .setPublicVersion(genericAlert(context).build())
+        manager.notify("$route/", CLOUD_ID, builder.build())
     }
 }
 
 @Synchronized
-fun markFirst(context: Context, event: String): Boolean {
-    val prefs = context.cloud()
+fun markFirst(context: Context, event: String, route: String = context.hosts.active()): Boolean {
+    val prefs = context.cloud(route)
     if (!prefs.getBoolean("optIn", false)) return true
     val recent = prefs.getString("recent", "").orEmpty().split(",")
     if (event in recent) return false

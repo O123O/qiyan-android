@@ -65,7 +65,7 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Logo(40)
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                    Text("Connection", fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                    Text(client.name, maxLines = 1, fontSize = 21.sp, fontWeight = FontWeight.Bold)
                     Text(client.server, color = colors.onSurfaceVariant, fontSize = 13.sp)
                 }
                 if (!client.online)
@@ -148,7 +148,7 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                         }
                         Toggle("Background monitoring", alerts.watching) { alerts.watch(it) }
                         Text(
-                            "Keep a live status notification and stay connected after closing the app. Uses more battery.",
+                            "Keep all linked servers connected after closing the app. Uses more battery.",
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
                             color = colors.onSurfaceVariant,
@@ -200,7 +200,6 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
             ) {
                 Toggle("Require unlock", alerts.locked) {
                     alerts.lock(it)
-                    if (alerts.previews) client.connect()
                     StatusWidget.render(ctx)
                 }
                 Text(

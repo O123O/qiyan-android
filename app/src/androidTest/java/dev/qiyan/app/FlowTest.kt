@@ -19,7 +19,7 @@ class FlowTest {
 
     private fun tap(label: String) = ui.onNodeWithContentDescription(label).performClick()
 
-    private val base = "http://127.0.0.1:18765"
+    private var base = "http://127.0.0.1:18765"
     private val http = OkHttpClient()
 
     private fun admin(action: String, id: String? = null, access: String = "control"): JSONObject {
@@ -42,7 +42,7 @@ class FlowTest {
         }
     }
 
-    private fun pair(access: String): String {
+    private fun pair(access: String, name: String? = null): String {
         val invite = admin("start")
         ui.onNodeWithText("Enter pairing code").performClick()
         ui.onNodeWithTag("invitation")
@@ -55,8 +55,96 @@ class FlowTest {
         ui.onNodeWithTag("fingerprint")
             .assertTextEquals(pending.getString("fingerprint").chunked(4).joinToString(" · "))
         admin("approve", id, access)
+        awaitText("Name this server")
+        if (name != null) ui.onNodeWithTag("server-name").performTextReplacement(name)
+        ui.onNodeWithText("Save").performClick()
         awaitText("mobile")
         return id
+    }
+
+    @Test
+    fun twoServers() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val ctx = inst.targetContext
+        val app = ctx.hosts
+        if (android.os.Build.VERSION.SDK_INT >= 33)
+            inst.uiAutomation.grantRuntimePermission(ctx.packageName, POST)
+        if (android.os.Build.VERSION.SDK_INT >= 37)
+            inst.uiAutomation.grantRuntimePermission(ctx.packageName, LOCAL)
+        val a = pair("control", "Home")
+        val home = app.current!!
+        ui.onNodeWithText("mobile").performClick()
+        ui.onNodeWithTag("composer").performTextInput("Draft on Home")
+        tap("Back")
+        tap("Switch server")
+        ui.onNodeWithText("Link another server").performClick()
+        base = "http://127.0.0.1:18766"
+        val b = pair("read", "Office")
+        val office = app.current!!
+        assertNotEquals(home.route, office.route)
+        assertEquals(2, app.routes.size)
+        assertEquals(a, Credentials(ctx, home.route).identity()!!.id)
+        assertEquals(b, Credentials(ctx, office.route).identity()!!.id)
+        assertTrue(office.readOnly)
+        assertFalse(home.readOnly)
+        assertNull(resolvePushRoute(ctx, emptyMap()))
+        assertNull(resolvePushRoute(ctx, mapOf("route" to "unknown")))
+        assertEquals(home.route, resolvePushRoute(ctx, mapOf("route" to home.route)))
+        tap("Switch server")
+        tap("Edit Office")
+        ui.onNodeWithTag("server-name").performTextReplacement("Work")
+        tap("Violet")
+        ui.onNodeWithText("Save").performClick()
+        ui.waitUntil(5000) { office.name == "Work" && office.color == 2 }
+        ui.onNodeWithText("Home").performClick()
+        awaitText("Conversations")
+        ui.onNodeWithText("mobile").performClick()
+        awaitText("Draft on Home")
+        val manager = ctx.getSystemService(android.app.NotificationManager::class.java)
+        // Two generic pushes with the same event ID must survive independently.
+        val event = java.util.UUID.randomUUID().toString()
+        for (client in listOf(home, office)) {
+            ctx.prefs("cloud", client.route).edit().putBoolean("optIn", true).apply()
+            showCloudAlert(ctx, mapOf("event" to event, "route" to client.route))
+        }
+        ui.waitUntil(5000) { manager.activeNotifications.count { it.id == CLOUD_ID } == 2 }
+        ui.runOnIdle { office.push.stop() }
+        ui.waitUntil(5000) {
+            manager.activeNotifications.filter { it.id == CLOUD_ID }.singleOrNull()?.tag ==
+                "${home.route}/"
+        }
+        ui.runOnIdle { home.push.stop() }
+        val data =
+            JSONObject(
+                """{"kind":"turn-finished","conversation":{"kind":"worker","nickname":"mobile"}}"""
+            )
+        ui.runOnIdle {
+            home.alerts.receive(data, home.sessions)
+            office.alerts.receive(data, office.sessions)
+        }
+        ui.waitUntil(5000) {
+            manager.activeNotifications.count { it.tag?.endsWith("/worker:mobile") == true } == 2
+        }
+        val note =
+            manager.activeNotifications
+                .first { it.tag == "${office.route}/worker:mobile" }
+                .notification
+        assertEquals("Work · mobile", note.extras.getString(android.app.Notification.EXTRA_TITLE))
+        note.contentIntent.send()
+        awaitText("Read-only device")
+        assertSame(office, app.current)
+        ui.runOnIdle { office.alerts.mute("worker:mobile", true) }
+        assertTrue(home.alerts.muted.isEmpty())
+        tap("Back")
+        admin("revoke", b)
+        ui.waitUntil(8000) { app.current === home && app.routes == listOf(home.route) }
+        assertNull(Credentials(ctx, office.route).identity())
+        assertTrue(home.online)
+        awaitText("Draft on Home")
+        tap("Back")
+        tap("Connection settings")
+        ui.onNodeWithText("Disconnect").performClick()
+        awaitText("Link to QiYan")
     }
 
     @Test
@@ -83,7 +171,7 @@ class FlowTest {
         assertEquals(id, stored.id)
         assertEquals(
             setOf("alias", "device", "origin", "read"),
-            context.getSharedPreferences("connection", 0).all.keys,
+            context.prefs("connection", context.hosts.active()).all.keys,
         )
         val store = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         assertNull(store.getKey(stored.alias, null).encoded)
@@ -107,7 +195,7 @@ class FlowTest {
                 android.os.Looper.myLooper() != android.os.Looper.getMainLooper()
             }
         assertTrue(registrationThread.get(5, java.util.concurrent.TimeUnit.SECONDS))
-        val cloud = context.getSharedPreferences("cloud", 0)
+        val cloud = context.prefs("cloud", active.route)
         assertFalse(cloud.getBoolean("optIn", false))
         assertTrue(com.google.firebase.FirebaseApp.getApps(context).isEmpty())
         assertNull(active.push.config)
@@ -148,11 +236,13 @@ class FlowTest {
         assertNull(stored.preview(java.util.UUID.randomUUID().toString(), alert.getValue("box")))
         showCloudAlert(context, alert)
         ui.waitUntil(5000) {
-            manager.activeNotifications.any { it.tag == "worker:mobile" && it.id == 55 }
+            manager.activeNotifications.any {
+                it.tag == "${active.route}/worker:mobile" && it.id == 55
+            }
         }
         val rich =
             manager.activeNotifications
-                .first { it.tag == "worker:mobile" && it.id == 55 }
+                .first { it.tag == "${active.route}/worker:mobile" && it.id == 55 }
                 .notification
         assertEquals(
             "mobile · Task finished",
@@ -168,7 +258,9 @@ class FlowTest {
         )
         ui.runOnIdle { active.alerts.lock(true) }
         showCloudAlert(context, packet())
-        ui.waitUntil(5000) { manager.activeNotifications.none { it.id == 55 && it.tag != null } }
+        ui.waitUntil(5000) {
+            manager.activeNotifications.none { it.id == 55 && it.tag != "${active.route}/" }
+        }
         assertEquals(
             "QiYan",
             manager.activeNotifications
@@ -182,10 +274,10 @@ class FlowTest {
             active.alerts.mute("worker:mobile", true)
         }
         showCloudAlert(context, packet())
-        assertFalse(manager.activeNotifications.any { it.id == 55 && it.tag != null })
+        assertFalse(manager.activeNotifications.any { it.id == 55 && it.tag != "${active.route}/" })
         ui.runOnIdle { active.alerts.mute("worker:mobile", false) }
         cloud.edit().clear().apply()
-        manager.cancel(55)
+        manager.cancel("${active.route}/", 55)
         tap("Search")
         ui.onNodeWithText("Search projects or assistants").performTextInput("mobile")
         tap("Search")
@@ -202,9 +294,13 @@ class FlowTest {
         tap("Send")
         awaitText(marker)
         awaitText("All done. " + marker)
-        ui.waitUntil(8000) { manager.activeNotifications.any { it.tag == "worker:mobile" } }
+        ui.waitUntil(8000) {
+            manager.activeNotifications.any { it.tag == "${active.route}/worker:mobile" }
+        }
         val notification =
-            manager.activeNotifications.first { it.tag == "worker:mobile" }.notification
+            manager.activeNotifications
+                .first { it.tag == "${active.route}/worker:mobile" }
+                .notification
         assertEquals(
             "All done. " + marker,
             notification.extras.getString(android.app.Notification.EXTRA_TEXT),
@@ -242,7 +338,9 @@ class FlowTest {
                 client.sessions,
             )
         }
-        ui.waitUntil(5000) { manager.activeNotifications.none { it.tag == "worker:mobile" } }
+        ui.waitUntil(5000) {
+            manager.activeNotifications.none { it.tag == "${active.route}/worker:mobile" }
+        }
         ui.runOnIdle { client.alerts.mute("worker:mobile", false) }
         tap("Goal")
         ui.onNodeWithTag("objective").performTextReplacement("Build for Android")
@@ -295,8 +393,7 @@ class FlowTest {
         val appB = second.initialize(context)
         assertEquals(second.senderId, appB.options.gcmSenderId)
         appB.delete()
-        context.restoreCloud()
-        assertFalse(cloud.getBoolean("optIn", false))
+        assertNull(cloud.config(Credentials(context).identity()?.id))
         assertTrue(com.google.firebase.FirebaseApp.getApps(context).isEmpty())
         cloud.edit().clear().apply()
     }

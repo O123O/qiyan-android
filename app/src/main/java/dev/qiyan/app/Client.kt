@@ -3,8 +3,6 @@ package dev.qiyan.app
 import android.app.*
 import android.net.Uri
 import androidx.compose.runtime.*
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
@@ -20,15 +18,21 @@ enum class Link {
     Retrying,
 }
 
-class Client(private val app: Application) : AndroidViewModel(app) {
-    val alerts = Alerts(app)
-    val push = Push(app)
+class Client(private val app: QiYanApp, val route: String) {
+    val hosts
+        get() = app
+
+    var name by mutableStateOf(app.label(route))
+    var color by mutableIntStateOf(app.tint(route))
+    private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val alerts = Alerts(app, route)
+    val push = Push(app, route)
     var pushAvailable by mutableStateOf(false)
         private set
 
     private var pushUpdating = false
     private var pushAgain = false
-    private val vault = Credentials(app)
+    private val vault = Credentials(app, route)
     private val http =
         OkHttpClient.Builder()
             .followRedirects(false)
@@ -100,18 +104,22 @@ class Client(private val app: Application) : AndroidViewModel(app) {
 
     init {
         if (vault.legacy) {
-            forget()
+            vault.clear()
             error = "Device pairing replaces the saved web token. Link this phone from the Web UI."
         } else if (vault.identity() != null) connect()
     }
 
     fun pair(invite: Invitation) {
         if (link != Link.Setup) return
+        if (app.clients.any { it !== this && it.server == invite.origin }) {
+            error = "This server is already linked. Switch to it in Servers."
+            return
+        }
         server = invite.origin
         link = Link.Connecting
         error = null
         val alias = "qiyan-" + UUID.randomUUID()
-        authentication = viewModelScope.launch {
+        authentication = clientScope.launch {
             try {
                 val (identity, code) =
                     withContext(Dispatchers.IO) { vault.claim(http, invite, alias) }
@@ -141,6 +149,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
 
     private fun authenticated(identity: Identity, grant: Grant) {
         vault.save(identity, grant)
+        app.linked(this)
         readOnly = grant.readOnly
         pushAvailable = grant.pushAvailable
         push.configure(identity, grant.pushConfig.takeIf { pushAvailable })
@@ -179,6 +188,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         error = null
         select(null)
         link = Link.Setup
+        if (route in app.routes) app.drop(this)
         StatusWidget.render(app)
     }
 
@@ -191,7 +201,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         alerts.service?.refresh()
         StatusWidget.render(app)
         val identity = vault.identity() ?: return forget()
-        authentication = viewModelScope.launch {
+        authentication = clientScope.launch {
             try {
                 val grant =
                     withContext(Dispatchers.IO) { vault.grant(http, identity) }
@@ -211,7 +221,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         link = Link.Retrying
         alerts.service?.refresh()
         StatusWidget.render(app)
-        reconnect = viewModelScope.launch {
+        reconnect = clientScope.launch {
             delay(backoff * 1000)
             backoff = (backoff * 2).coerceAtMost(30)
             connect()
@@ -239,7 +249,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         // OkHttp invokes this in frame order, off the UI thread.
                         val frame = runCatching { JSONObject(text) }.getOrNull()
-                        viewModelScope.launch {
+                        clientScope.launch {
                             if (webSocket !== socket) return@launch
                             try {
                                 receive(requireNotNull(frame))
@@ -263,19 +273,21 @@ class Client(private val app: Application) : AndroidViewModel(app) {
                     }
                 },
             )
-        handshake = viewModelScope.launch {
+        handshake = clientScope.launch {
             delay(15000)
             socket?.let { failed(it, false) }
         }
     }
 
     private fun reject(message: String) {
+        val selected = app.current == this
+        val linked = route in app.routes
         forget()
-        error = message
+        if (selected && linked) app.current?.error = "$name · $message" else error = message
     }
 
     private fun failed(ws: WebSocket, unauthorized: Boolean) {
-        viewModelScope.launch {
+        clientScope.launch {
             if (ws !== socket) return@launch
             if (unauthorized) {
                 reject("This phone was unlinked. Pair again in Linked devices.")
@@ -410,7 +422,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
     // accounting is synchronous even when the display skips intermediate frames.
     private fun renderSoon() {
         if (rendering?.isActive == true) return
-        rendering = viewModelScope.launch {
+        rendering = clientScope.launch {
             delay(16)
             if (!timeline.resetting) {
                 history = timeline.cursor != null
@@ -431,6 +443,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         val body =
             JSONObject()
                 .put("fid", fid)
+                .put("route", route)
                 .put("senderId", push.config?.senderId.takeIf { push.enabled })
                 .put("previews", previews)
                 .put("muted", org.json.JSONArray(alerts.muted.toList()))
@@ -441,7 +454,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
                 .build()
         val current = generation
         pushUpdating = true
-        viewModelScope.launch {
+        clientScope.launch {
             val ok =
                 withContext(Dispatchers.IO) {
                     runCatching {
@@ -487,9 +500,17 @@ class Client(private val app: Application) : AndroidViewModel(app) {
             else null
         forget()
         if (req != null)
-            viewModelScope.launch(Dispatchers.IO) {
-                runCatching { http.newCall(req).execute().close() }
-            }
+            http
+                .newCall(req)
+                .enqueue(
+                    object : Callback {
+                        override fun onFailure(call: Call, e: java.io.IOException) {}
+
+                        override fun onResponse(call: Call, response: Response) {
+                            response.close()
+                        }
+                    }
+                )
     }
 
     fun refresh() {
@@ -511,7 +532,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
                         post(body.toString().toRequestBody("application/json".toMediaType()))
                 }
                 .build()
-        viewModelScope.launch {
+        clientScope.launch {
             val result =
                 withContext(Dispatchers.IO) {
                     runCatching {
@@ -546,7 +567,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         val current = generation
         val req = request("/api/upload?name=" + Uri.encode(name)).post(Attachment(app, uri)).build()
         uploading = true
-        viewModelScope.launch {
+        clientScope.launch {
             val path =
                 withContext(Dispatchers.IO) {
                     runCatching {
@@ -622,7 +643,8 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         action("/api/v1/conversations/${selected!!.key}/goal", body) {}
     }
 
-    override fun onCleared() {
+    fun dispose() {
+        clientScope.cancel()
         close()
         http.dispatcher.cancelAll()
     }

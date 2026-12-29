@@ -81,8 +81,8 @@ private fun request(
     }
 }
 
-class Credentials(context: Context) {
-    private val prefs = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
+class Credentials(context: Context, route: String = context.hosts.active()) {
+    private val prefs = context.prefs("connection", route)
     val legacy
         get() = prefs.contains("sealed")
 
