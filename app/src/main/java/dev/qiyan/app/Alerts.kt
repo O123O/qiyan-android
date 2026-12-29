@@ -127,6 +127,7 @@ class Alerts(private val app: QiYanApp, private val route: String) {
         prefs.edit { putBoolean("previews", value) }
         if (!value) {
             dismissDetails()
+            service?.refresh()
             val vault = Credentials(app, route)
             vault.identity()?.let { vault.delete(it.alertAlias()) }
         }
@@ -198,60 +199,108 @@ class Alerts(private val app: QiYanApp, private val route: String) {
         val pending = PendingIntent.getBroadcast(app, 0, action, flags)
         return Notification.Action.Builder(null, if (reply) "Reply" else "Stop task", pending)
             .apply {
-                if (reply)
-                    addRemoteInput(
-                        RemoteInput.Builder(REPLY).setLabel("Reply to " + session.title).build()
-                    )
+                if (reply) addRemoteInput(RemoteInput.Builder(REPLY).setLabel("Reply").build())
                 if (Build.VERSION.SDK_INT >= 31) setAuthenticationRequired(true)
             }
             .build()
     }
 
-    fun live(client: Client): Notification {
-        val linked = app.clients.filter { it.route in app.routes }
-        val active = linked.flatMap { c ->
-            c.sessions.filter { it.status == "working" && it.key !in c.alerts.muted }
+    // Include tap and stop targets, but ignore unrelated updates such as activity timestamps.
+    internal data class LiveStatus(
+        val route: String,
+        val color: Int,
+        val label: String,
+        val key: String?,
+        val progress: Boolean,
+        val stopMapping: String?,
+        val stopTurn: String?,
+    )
+
+    internal fun live(
+        client: Client,
+        previous: LiveStatus? = null,
+        post: (Notification) -> Unit,
+    ): LiveStatus {
+        var linked = 0
+        var online = 0
+        var active = 0
+        var single: Session? = null
+        for (server in app.clients) {
+            if (server.route !in app.routes) continue
+            linked++
+            if (server.online) online++
+            val muted = server.alerts.muted
+            for (session in server.sessions) {
+                if (session.status != "working" || session.key in muted) continue
+                active++
+                single = if (active == 1) session else null
+            }
         }
-        val multi = linked.size > 1
-        val single = active.singleOrNull()
+        val multi = linked > 1
         val label =
             when {
-                multi && !locked ->
-                    "${linked.count{it.online}} of ${linked.size} online · ${active.size} working"
+                multi && !locked -> "$online of $linked online · $active working"
                 !client.online -> "Reconnecting…"
-                active.isEmpty() -> "Watching for updates"
+                active == 0 -> "Watching for updates"
                 locked -> "Tasks in progress"
-                single != null -> single.title + " is working"
-                else -> "${active.size} conversations working"
+                single == null -> "$active conversations working"
+                !previews || app.getSystemService(KeyguardManager::class.java).isDeviceLocked ->
+                    "Task in progress"
+                else -> single.title + " is working"
             }
+        val stop = single?.takeIf {
+            client.online &&
+                !locked &&
+                !multi &&
+                !client.readOnly &&
+                it.turn.isNotBlank() &&
+                Build.VERSION.SDK_INT >= 31
+        }
+        val status =
+            LiveStatus(
+                route,
+                client.color,
+                label,
+                if (multi) null else single?.key,
+                client.online && active > 0,
+                stop?.mapping,
+                stop?.turn,
+            )
+        if (status == previous) return status
         val intent = Intent(app, Monitor::class.java).setAction("pause")
-        return base(app, LIVE, "QiYan", label, if (multi) null else single?.key, route)
-            .apply {
-                setOnlyAlertOnce(true)
-                setOngoing(true)
-                setShowWhen(false)
-                if (client.online && active.isNotEmpty()) {
-                    setProgress(0, 0, true)
-                    if (
-                        !locked &&
-                            !multi &&
-                            !client.readOnly &&
-                            single != null &&
-                            single.turn.isNotBlank() &&
-                            Build.VERSION.SDK_INT >= 31
+        val notification =
+            base(app, LIVE, "QiYan", label, status.key, route)
+                .apply {
+                    setOnlyAlertOnce(true)
+                    setOngoing(true)
+                    setShowWhen(false)
+                    setPublicVersion(
+                        Notification.Builder(app, LIVE)
+                            .setSmallIcon(R.drawable.ic_notify)
+                            .setContentTitle("QiYan")
+                            .setContentText("Background monitoring")
+                            .setShowWhen(false)
+                            .build()
                     )
-                        addAction(action(single, STOP))
+                    if (status.progress) setProgress(0, 0, true)
+                    if (stop != null) addAction(action(stop, STOP))
+                    addAction(
+                        Notification.Action.Builder(
+                                null,
+                                "Stop monitoring",
+                                PendingIntent.getService(
+                                    app,
+                                    0,
+                                    intent,
+                                    PendingIntent.FLAG_IMMUTABLE,
+                                ),
+                            )
+                            .build()
+                    )
                 }
-                addAction(
-                    Notification.Action.Builder(
-                            null,
-                            "Stop monitoring",
-                            PendingIntent.getService(app, 0, intent, PendingIntent.FLAG_IMMUTABLE),
-                        )
-                        .build()
-                )
-            }
-            .build()
+                .build()
+        post(notification)
+        return status
     }
 
     fun receive(e: JSONObject, sessions: List<Session>) {
@@ -271,18 +320,21 @@ class Alerts(private val app: QiYanApp, private val route: String) {
                 (quiet && quietNow(start, end, LocalTime.now().toSecondOfDay() / 60))
         )
             return
-        val message = alertStatus(e.optString("kind")) ?: return
+        val status = alertStatus(e.optString("kind")) ?: return
         val hidden = locked || app.getSystemService(KeyguardManager::class.java).isDeviceLocked
-        val title = if (hidden) "QiYan" else app.serverTitle(route, s.title)
+        val title =
+            if (hidden) "QiYan" else app.serverTitle(route, if (previews) s.title else "QiYan")
+        val message = if (!hidden && previews) status else "New activity · Open QiYan to review"
         val reply = if (!hidden && previews) e.optString("preview") else ""
         val n =
-            base(app, CHANNEL, title, message, key, route)
+            base(app, CHANNEL, title, message, key, route, s.mapping)
                 .details(app, title, message, reply)
                 .apply {
                     setAutoCancel(true)
                     setCategory(Notification.CATEGORY_MESSAGE)
                     if (
-                        !locked &&
+                        !hidden &&
+                            previews &&
                             !Credentials(app, route).readOnly &&
                             id.isNotEmpty() &&
                             Build.VERSION.SDK_INT >= 31
@@ -294,7 +346,12 @@ class Alerts(private val app: QiYanApp, private val route: String) {
     }
 }
 
-fun openChat(context: Context, key: String?, route: String? = null): PendingIntent {
+fun openChat(
+    context: Context,
+    key: String?,
+    route: String? = null,
+    mapping: String? = null,
+): PendingIntent {
     val intent = Intent(context, MainActivity::class.java)
     if (route != null) {
         intent.putExtra("server", route)
@@ -304,8 +361,10 @@ fun openChat(context: Context, key: String?, route: String? = null): PendingInte
                 .authority("open")
                 .appendPath(route)
                 .appendPath(key.orEmpty())
+                .appendPath(mapping.orEmpty())
                 .build()
     }
+    if (mapping != null) intent.putExtra("mapping", mapping)
     if (key != null) intent.putExtra("conversation", key)
     return PendingIntent.getActivity(
         context,
@@ -322,6 +381,7 @@ private fun base(
     text: String,
     key: String?,
     route: String,
+    mapping: String? = null,
 ) =
     Notification.Builder(c, channel)
         .setSmallIcon(R.drawable.ic_notify)
@@ -329,9 +389,11 @@ private fun base(
         .setContentText(text)
         .setColor(swatches[c.hosts.tint(route)].toInt())
         .setVisibility(Notification.VISIBILITY_PRIVATE)
-        .setContentIntent(openChat(c, key, route))
+        .setContentIntent(openChat(c, key, route, mapping))
 
 class Monitor : Service() {
+    private var lastStatus: Alerts.LiveStatus? = null
+
     private val owner
         get() = application as QiYanApp
 
@@ -350,7 +412,9 @@ class Monitor : Service() {
             stopSelf()
             return
         }
-        startForeground(SERVICE_ID, client.alerts.live(client))
+        val current = client
+        lastStatus = current.alerts.live(current) { startForeground(SERVICE_ID, it) }
+        owner.reconcile()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -366,14 +430,20 @@ class Monitor : Service() {
 
     fun refresh() {
         if (owner.routes.isEmpty()) return
-        if (canNotify())
-            getSystemService(NotificationManager::class.java)
-                .notify(SERVICE_ID, client.alerts.live(client))
-        else owner.watch(false)
+        if (!canNotify()) {
+            owner.watch(false)
+            return
+        }
+        val current = client
+        lastStatus =
+            current.alerts.live(current, lastStatus) {
+                getSystemService(NotificationManager::class.java).notify(SERVICE_ID, it)
+            }
     }
 
     override fun onDestroy() {
         owner.monitor = null
+        owner.reconcile()
         (application as QiYanApp).release()
         super.onDestroy()
     }

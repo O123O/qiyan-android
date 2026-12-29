@@ -166,7 +166,13 @@ class Timeline {
             "reset-end" -> {
                 val replacement = reset ?: return false
                 val lower = from
-                if (lower == null) {
+                // A replay overflow can skip more than one page. Only the page boundary
+                // proves continuity, since pending or streaming rows may appear in both views.
+                val overlaps =
+                    replacement.values.any {
+                        it.order == lower && data[it.id]?.order == lower
+                    }
+                if (lower == null || (replacement.isNotEmpty() && !overlaps)) {
                     data.clear()
                     paged.clear()
                 } else data.entries.removeAll { it.key !in paged && it.value.order >= lower }

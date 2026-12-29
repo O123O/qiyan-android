@@ -38,7 +38,10 @@ class Client(private val app: QiYanApp, val route: String) {
             .followRedirects(false)
             .followSslRedirects(false)
             .retryOnConnectionFailure(false)
-            .pingInterval(20, TimeUnit.SECONDS)
+            // Retire idle HTTP connections before the server's five-second keep-alive
+            // timeout. A stale pooled socket can otherwise lose a non-retryable POST.
+            .connectionPool(ConnectionPool(4, 4, TimeUnit.SECONDS))
+            .pingInterval(30, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .build()
     private var socket: WebSocket? = null
@@ -58,8 +61,12 @@ class Client(private val app: QiYanApp, val route: String) {
     private var subscription = ""
     private var timeline = Timeline()
     private var requested = ""
-    private val drafts = mutableStateMapOf<String, String>()
-    private var pendingOpen: String? = null
+    private val drafts = mutableStateMapOf<String, Draft>()
+    private var pendingOpen: Pair<String, String?>? = null
+    private var suspended = route in app.routes
+    private var connectedAt: Long? = null
+    internal val streaming
+        get() = online && requested.isNotEmpty()
 
     var server by mutableStateOf(vault.origin)
         private set
@@ -93,11 +100,14 @@ class Client(private val app: QiYanApp, val route: String) {
 
     var error by mutableStateOf<String?>(null)
     var trace by mutableStateOf<String?>(null)
-    var draft: String
-        get() = drafts[selected?.key].orEmpty()
-        set(value) {
-            selected?.let { drafts[it.key] = value }
-        }
+    private var traceRequest = 0L
+    private var pageRequest = 0L
+    val draft: String
+        get() = drafts[selected?.key]?.text.orEmpty()
+
+    fun editDraft(session: Session, value: String) {
+        if (session.matches(selected) && !readOnly) drafts[session.key] = Draft(value)
+    }
 
     val online
         get() = link == Link.Online
@@ -106,7 +116,7 @@ class Client(private val app: QiYanApp, val route: String) {
         if (vault.legacy) {
             vault.clear()
             error = "Device pairing replaces the saved web token. Link this phone from the Web UI."
-        } else if (vault.identity() != null) connect()
+        } else if (suspended) link = Link.Connecting
     }
 
     fun pair(invite: Invitation) {
@@ -155,7 +165,11 @@ class Client(private val app: QiYanApp, val route: String) {
         pushAvailable = grant.pushAvailable
         push.configure(identity, grant.pushConfig.takeIf { pushAvailable })
         token = grant.token
-        openSocket()
+        if (app.needsConnection) openSocket()
+        else {
+            suspended = true
+            link = Link.Retrying
+        }
     }
 
     private fun close() {
@@ -198,7 +212,26 @@ class Client(private val app: QiYanApp, val route: String) {
     private fun request(path: String) =
         Request.Builder().url(server + path).header("Authorization", "Bearer $token")
 
+    internal fun updateTransport() {
+        if (!app.needsConnection) {
+            if (!suspended) {
+                suspended = true
+                close()
+                link = Link.Retrying
+                StatusWidget.render(app)
+            }
+        } else if (suspended) {
+            backoff = 1
+            connect()
+        } else if (online && ((app.canStream(this) && selected != null) != streaming)) {
+            subscribe()
+        }
+    }
+
     fun connect() {
+        if (!app.needsConnection || route !in app.routes) return
+        suspended = false
+        connectedAt = null
         close()
         link = if (sessions.isEmpty()) Link.Connecting else Link.Retrying
         alerts.service?.refresh()
@@ -221,12 +254,15 @@ class Client(private val app: QiYanApp, val route: String) {
     }
 
     private fun retry() {
+        if (suspended || !app.needsConnection) return
+        connectedAt?.let { if (android.os.SystemClock.elapsedRealtime() - it >= 30000) backoff = 1 }
         link = Link.Retrying
         alerts.service?.refresh()
         StatusWidget.render(app)
         reconnect = clientScope.launch {
-            delay(backoff * 1000)
-            backoff = (backoff * 2).coerceAtMost(30)
+            val seconds = backoff.coerceAtMost(if (app.visible(this@Client)) 30L else 300L)
+            delay(seconds * 1000 + kotlin.random.Random.nextLong(seconds * 200))
+            backoff = (seconds * 2).coerceAtMost(300)
             connect()
         }
     }
@@ -334,9 +370,15 @@ class Client(private val app: QiYanApp, val route: String) {
         }
     }
 
-    fun openFromNotification(key: String) {
-        pendingOpen = key
-        sessions.firstOrNull { it.key == key }?.let { select(it) }
+    fun openFromNotification(key: String, mapping: String? = null) {
+        if (!online) {
+            select(null)
+            pendingOpen = key to mapping
+            return
+        }
+        val target = sessions.find { it.key == key && (mapping == null || it.mapping == mapping) }
+        select(target)
+        if (target == null) error = "Conversation is no longer available."
     }
 
     fun select(session: Session?) {
@@ -358,12 +400,15 @@ class Client(private val app: QiYanApp, val route: String) {
     }
 
     private fun subscribe() {
-        val session = selected
-        requested = session?.key.orEmpty()
+        val session = selected?.takeIf { app.canStream(this) }
         if (session == null) {
-            socket?.send("""{"type":"unsubscribe"}""")
+            if (requested.isNotEmpty()) socket?.send("""{"type":"unsubscribe"}""")
+            requested = ""
+            subscription = ""
+            rendering?.cancel()
             return
         }
+        requested = session.key
         val cmd = JSONObject().put("type", "subscribe").put("conversation", session.conversation())
         if (subscription.isNotEmpty())
             cmd.put(
@@ -385,7 +430,6 @@ class Client(private val app: QiYanApp, val route: String) {
                 if (pushAvailable && (push.enabled || push.needsRemoval())) syncPush()
                 alerts.cursor = e.optString("alertCursor")
                 requested = ""
-                backoff = 1
             }
             "sessions" -> {
                 reject("Update the QiYan server to client API v1.")
@@ -394,6 +438,7 @@ class Client(private val app: QiYanApp, val route: String) {
             "conversations" -> {
                 handshake?.cancel()
                 val justConnected = !online
+                if (justConnected) connectedAt = android.os.SystemClock.elapsedRealtime()
                 link = Link.Online
                 val next = e.getJSONArray("conversations").sessions()
                 val mappings = next.associate { it.key to it.mapping }
@@ -403,11 +448,13 @@ class Client(private val app: QiYanApp, val route: String) {
                 alerts.service?.refresh()
                 StatusWidget.render(app)
                 val active = selected
-                val fresh = sessions.firstOrNull { it.key == (pendingOpen ?: active?.key) }
-                if (active?.mapping != fresh?.mapping || pendingOpen != null) select(fresh)
+                val fresh = sessions.firstOrNull { it.key == active?.key }
+                val target = pendingOpen
+                if (target != null) openFromNotification(target.first, target.second)
+                else if (active?.mapping != fresh?.mapping) select(fresh)
                 else {
                     selected = fresh
-                    if (fresh != null && requested != fresh.key) subscribe()
+                    if (fresh != null && app.canStream(this) && requested != fresh.key) subscribe()
                 }
                 if (justConnected) presence()
             }
@@ -427,11 +474,12 @@ class Client(private val app: QiYanApp, val route: String) {
                 }
             }
             "subscribed" -> {
-                if (e.getJSONObject("conversation").key() != selected?.key) return
+                if (!streaming || e.getJSONObject("conversation").key() != selected?.key) return
                 val id = e.getString("subscriptionId")
                 if (id != subscription) {
                     rendering?.cancel()
                     timeline = Timeline()
+                    trace = null
                     history = false
                 }
                 subscription = id
@@ -441,6 +489,7 @@ class Client(private val app: QiYanApp, val route: String) {
                     subscription = ""
                     requested = ""
                     timeline = Timeline()
+                    trace = null
                     rows = emptyList()
                     loading = true
                 }
@@ -448,12 +497,16 @@ class Client(private val app: QiYanApp, val route: String) {
                 if (subscription.isEmpty() || e.optString("subscriptionId") != subscription) return
                 if (!timeline.apply(e)) {
                     subscription = ""
-                    connect()
+                    close()
+                    retry()
                     return
                 }
                 status = timeline.state
                 if (!timeline.resetting && e.has("seq")) {
-                    if (e.getString("type") == "reset-end") loading = false
+                    if (e.getString("type") == "reset-end") {
+                        pageRequest++
+                        loading = false
+                    }
                     renderSoon()
                 }
             }
@@ -480,50 +533,18 @@ class Client(private val app: QiYanApp, val route: String) {
             return
         }
         val identity = vault.identity() ?: return
-        val previews = push.enabled && alerts.previews && !alerts.locked
-        val fid = if (push.enabled) push.fid() ?: return else JSONObject.NULL
-        val body =
-            JSONObject()
-                .put("fid", fid)
-                .put("route", route)
-                .put("senderId", push.config?.senderId.takeIf { push.enabled })
-                .put("previews", previews)
-                .put("muted", org.json.JSONArray(alerts.muted.toList()))
-        val req =
-            request("/api/device/push")
-                .header("X-QiYan-Device", "1")
-                .post(body.toString().toRequestBody("application/json".toMediaType()))
-                .build()
+        val update = app.pushUpdate(route, identity) ?: return
+        val access = token
         val current = generation
         pushUpdating = true
         clientScope.launch {
             val ok =
                 withContext(Dispatchers.IO) {
-                    runCatching {
-                            http.newCall(req).execute().use { response ->
-                                if (!response.isSuccessful) return@use false
-                                if (previews) {
-                                    val source = response.body!!.source()
-                                    if (source.request(1025)) return@use false
-                                    val key = JSONObject(source.readUtf8()).optString("previewKey")
-                                    if (key.isEmpty()) return@use false
-                                    identity.installAlertKey(key)
-                                    if (
-                                        vault.identity() != identity ||
-                                            !push.enabled ||
-                                            !alerts.previews ||
-                                            alerts.locked
-                                    )
-                                        vault.delete(identity.alertAlias())
-                                } else vault.delete(identity.alertAlias())
-                                true
-                            }
-                        }
-                        .getOrDefault(false)
+                    runCatching { update.publish(app, identity, http, access) }.getOrDefault(false)
                 }
             if (generation == current) {
                 pushUpdating = false
-                push.report(ok)
+                if (app.pushUpdate(route, identity) == update) push.report(ok)
                 if (pushAgain) {
                     pushAgain = false
                     syncPush()
@@ -565,7 +586,13 @@ class Client(private val app: QiYanApp, val route: String) {
         error = null
     }
 
-    private fun action(path: String, body: JSONObject? = null, done: (JSONObject?) -> Unit) {
+    private fun action(
+        path: String,
+        body: JSONObject? = null,
+        isCurrent: () -> Boolean = { true },
+        onRejected: () -> Unit = {},
+        done: (JSONObject?) -> Unit,
+    ) {
         val current = generation
         val req =
             request(path)
@@ -585,7 +612,7 @@ class Client(private val app: QiYanApp, val route: String) {
                     }
                         .getOrNull()
                 }
-            if (generation != current) return@launch
+            if (generation != current || !isCurrent()) return@launch
             if (result?.has("unauthorized") == true) {
                 done(null)
                 error = "Session ended. Check the conversation before retrying."
@@ -593,8 +620,13 @@ class Client(private val app: QiYanApp, val route: String) {
                 return@launch
             }
             val failure = result?.optJSONObject("error")
-            if (failure?.optString("code") == "stale-cursor") refresh()
-            else if (failure != null) error = failure.optString("message")
+            if (failure?.optString("code") == "stale-cursor" && body == null) {
+                done(null)
+                refresh()
+                return@launch
+            }
+            if (failure?.optString("code") == "invalid") onRejected()
+            if (failure != null) error = failure.optString("message")
             else if (result == null) error = "No response. Check the conversation before retrying."
             try {
                 done(if (failure == null) result else null)
@@ -629,33 +661,43 @@ class Client(private val app: QiYanApp, val route: String) {
                 error = "The session changed. File path omitted."
             else
                 drafts[session.key] =
-                    listOf(drafts[session.key].orEmpty().trimEnd(), path)
-                        .filter { it.isNotBlank() }
-                        .joinToString(" ")
+                    Draft(
+                        listOf(drafts[session.key]?.text.orEmpty().trimEnd(), path)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" ")
+                    )
         }
     }
 
-    fun send() {
-        val key = selected?.key ?: return
-        val original = draft
-        if (!online || sending || uploading || original.isBlank()) return
+    fun send(session: Session) {
+        if (!online || readOnly || sending || uploading || !session.matches(selected)) return
+        val original = drafts[session.key] ?: return
+        if (original.text.isBlank()) return
         sending = true
-        val body = JSONObject().put("clientId", UUID.randomUUID()).put("text", original.trim())
-        action("/api/v1/conversations/$key/messages", body) {
+        action(
+            "/api/v1/conversations/${session.key}/messages",
+            session.messageBody(original),
+            onRejected = {
+                // A recorded rejection is final for that ID. A deliberate retry is a new send.
+                if (drafts[session.key] === original) drafts[session.key] = Draft(original.text)
+            },
+        ) {
             sending = false
-            if (it?.optBoolean("ok") == true && drafts[key] == original) drafts.remove(key)
+            if (it?.optBoolean("ok") == true) drafts.acknowledge(session.key, original)
         }
     }
 
     fun older() {
+        val session = selected ?: return
         val cursor = timeline.cursor ?: return
         if (loading || !online || subscription.isEmpty()) return
         val active = timeline
+        val request = ++pageRequest
         loading = true
         action(
-            "/api/v1/conversations/${selected!!.key}/rows?subscriptionId=$subscription&before=${Uri.encode(cursor)}"
+            "/api/v1/conversations/${session.key}/rows?subscriptionId=$subscription&before=${Uri.encode(cursor)}",
+            isCurrent = { timeline === active && pageRequest == request },
         ) {
-            if (timeline !== active) return@action
             loading = false
             if (it != null && active.cursor == cursor) {
                 active.older(it)
@@ -665,24 +707,28 @@ class Client(private val app: QiYanApp, val route: String) {
         }
     }
 
-    fun showTrace(turn: String) {
+    fun showTrace(session: Session, turn: String) {
+        if (!online || subscription.isEmpty() || !session.matches(selected)) return
         val active = timeline
+        val request = ++traceRequest
         trace = "Loading…"
         action(
-            "/api/v1/conversations/${selected!!.key}/turns/${Uri.encode(turn)}/trace?subscriptionId=$subscription"
+            "/api/v1/conversations/${session.key}/turns/${Uri.encode(turn)}/trace?subscriptionId=$subscription",
+            isCurrent = { timeline === active && trace != null && traceRequest == request },
         ) {
-            if (timeline === active && trace != null)
-                trace =
-                    it?.traceText()?.ifBlank { "No trace available." } ?: "Unable to read trace."
+            trace = it?.traceText()?.ifBlank { "No trace available." } ?: "Unable to read trace."
         }
     }
 
-    fun interrupt() = action("/api/v1/conversations/${selected!!.key}/interrupt", JSONObject()) {}
+    fun interrupt(session: Session) {
+        if (!online || readOnly) return
+        val body = session.interruptBody(selected) ?: return
+        action("/api/v1/conversations/${session.key}/interrupt", body) {}
+    }
 
-    fun goal(name: String, objective: String? = null) {
-        val body = JSONObject().put("requestId", UUID.randomUUID()).put("action", name)
-        if (objective != null) body.put("objective", objective.trim())
-        action("/api/v1/conversations/${selected!!.key}/goal", body) {}
+    fun goal(session: Session, name: String, objective: String? = null) {
+        if (!online || readOnly || !session.worker || !session.matches(selected)) return
+        action("/api/v1/conversations/${session.key}/goal", session.goalBody(name, objective)) {}
     }
 
     fun dispose() {

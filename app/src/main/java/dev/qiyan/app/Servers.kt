@@ -3,6 +3,7 @@ package dev.qiyan.app
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.compose.runtime.*
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
@@ -67,6 +68,21 @@ class QiYanApp : Application() {
         current?.presence(true)
     }
 
+    private var screens = 0
+    internal val needsConnection
+        get() = screens > 0 || (watching && monitor != null)
+
+    internal fun canStream(client: Client) = screens > 0 && current === client
+
+    internal fun started(delta: Int) {
+        screens += delta
+        reconcile()
+    }
+
+    internal fun reconcile() {
+        clients.forEach { if (it.route in routes) it.updateTransport() }
+    }
+
     var monitor: Monitor? = null
     var naming by mutableStateOf<Client?>(null)
     private var owners = 0
@@ -128,6 +144,7 @@ class QiYanApp : Application() {
         current = client
         if (previous !== client) {
             previous?.presence()
+            reconcile()
             client.presence(foreground)
         }
         if (client.route in routes) index.edit { putString("active", client.route) }
@@ -202,7 +219,8 @@ class QiYanApp : Application() {
         naming = null
         activate(destination)
         val key = intent.getStringExtra("conversation")
-        if (key == null) destination.select(null) else destination.openFromNotification(key)
+        if (key == null) destination.select(null)
+        else destination.openFromNotification(key, intent.getStringExtra("mapping"))
     }
 
     fun lock(value: Boolean) {
@@ -226,7 +244,26 @@ class QiYanApp : Application() {
             } catch (_: RuntimeException) {
                 watch(false)
             }
-        } else stopService(intent)
+        } else {
+            reconcile()
+            stopService(intent)
+        }
+    }
+}
+
+internal data class PendingDocument(
+    val route: String,
+    val key: String,
+    val mapping: String,
+    val uri: Uri? = null,
+) {
+    fun matches(client: Client): Boolean {
+        val selected = client.selected ?: return false
+        return client.hosts.current === client &&
+            !client.readOnly &&
+            client.route == route &&
+            selected.key == key &&
+            selected.mapping == mapping
     }
 }
 
@@ -240,7 +277,64 @@ class Screen(app: Application) : AndroidViewModel(app) {
     val client
         get() = requireNotNull(owner.current)
 
+    // Keep result owners and confirmations across rotation, never in saved state or preferences.
+    internal var document by mutableStateOf<PendingDocument?>(null)
+    internal var scanning: String? = null
+    internal var pendingInvite by mutableStateOf<Pair<String, Invitation>?>(null)
+    internal var requestingPermission: Pair<String, Invitation>? = null
+
+    internal fun documentResult(uri: Uri?) {
+        val target = document ?: return
+        if (target.uri != null) return
+        document =
+            if (uri?.scheme == "content" && target.matches(client)) target.copy(uri = uri) else null
+    }
+
+    internal fun scanResult(raw: String?) {
+        val route = scanning ?: return
+        scanning = null
+        if (raw != null && client.route == route) parseInvitation(client, raw)
+    }
+
+    internal fun parseInvitation(source: Client, raw: String) {
+        if (source !== client || source.link != Link.Setup) return
+        pendingInvite = invitation(raw)?.let { source.route to it }
+        source.error =
+            if (pendingInvite == null)
+                "Use a QiYan pairing code from an HTTPS server or a local tunnel."
+            else null
+    }
+
+    internal fun invitationFor(source: Client): Invitation? =
+        pendingInvite
+            ?.takeIf {
+                source === client && source.route == it.first && source.link == Link.Setup
+            }
+            ?.second
+
+    internal fun permissionResult() {
+        val (route, invite) = requestingPermission ?: return
+        requestingPermission = null
+        if (client.route == route && client.link == Link.Setup) client.pair(invite)
+    }
+
+    // Retain drafts across rotation and backgrounding, independent of network use.
+    private var started = false
+
+    fun start() {
+        if (started) return
+        started = true
+        owner.started(1)
+    }
+
+    fun stop() {
+        if (!started) return
+        started = false
+        owner.started(-1)
+    }
+
     override fun onCleared() {
+        stop()
         owner.release()
     }
 }

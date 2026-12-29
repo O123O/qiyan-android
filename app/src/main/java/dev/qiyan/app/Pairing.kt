@@ -1,10 +1,7 @@
 package dev.qiyan.app
 
-import android.content.pm.PackageManager
-import android.os.Build
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -15,41 +12,25 @@ import androidx.compose.ui.platform.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.*
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
 
 @Composable
 fun Setup(client: Client) {
-    val ctx = LocalContext.current
+    val activity = LocalActivity.current as MainActivity
+    val screen = activity.screen
     val colors = MaterialTheme.colorScheme
     var manual by remember { mutableStateOf(false) }
     var text by remember { mutableStateOf("") }
-    var pending by remember { mutableStateOf<Invitation?>(null) }
     val busy = client.link == Link.Connecting
     val canReturn = client.hosts.routes.isNotEmpty()
     fun cancel() {
+        screen.pendingInvite = null
         client.forget()
         if (canReturn) client.hosts.drop(client)
     }
     BackHandler(canReturn || busy) { cancel() }
-    val permit =
-        rememberLauncherForActivityResult(RequestPermission()) {
-            pending?.let(client::pair)
-            pending = null
-        }
-    fun parse(raw: String) {
-        pending = invitation(raw)
-        client.error =
-            if (pending == null) "Use a QiYan pairing code from an HTTPS server or a local tunnel."
-            else null
-    }
-    val scan =
-        rememberLauncherForActivityResult(ScanContract()) { result ->
-            result.contents?.let(::parse)
-        }
-    pending?.let { invite ->
+    screen.invitationFor(client)?.let { invite ->
         AlertDialog(
-            onDismissRequest = { pending = null },
+            onDismissRequest = { screen.pendingInvite = null },
             title = { Text("Link this phone?") },
             text = {
                 Text("Confirm this is your QiYan server before continuing.\n\n" + invite.origin)
@@ -59,21 +40,15 @@ fun Setup(client: Client) {
                     onClick = {
                         text = ""
                         manual = false
-                        if (
-                            Build.VERSION.SDK_INT >= 37 &&
-                                ctx.checkSelfPermission(LOCAL) != PackageManager.PERMISSION_GRANTED
-                        )
-                            permit.launch(LOCAL)
-                        else {
-                            pending = null
-                            client.pair(invite)
-                        }
+                        activity.confirmInvitation(client, invite)
                     }
                 ) {
                     Text("Continue")
                 }
             },
-            dismissButton = { TextButton(onClick = { pending = null }) { Text("Cancel") } },
+            dismissButton = {
+                TextButton(onClick = { screen.pendingInvite = null }) { Text("Cancel") }
+            },
         )
     }
     Column(
@@ -149,15 +124,8 @@ fun Setup(client: Client) {
             }
             Button(
                 onClick = {
-                    if (manual) parse(text)
-                    else
-                        scan.launch(
-                            ScanOptions()
-                                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                                .setBeepEnabled(false)
-                                .setOrientationLocked(false)
-                                .setPrompt("Scan the code in Linked devices")
-                        )
+                    if (manual) screen.parseInvitation(client, text)
+                    else activity.scanInvitation(client)
                 },
                 modifier = Modifier.fillMaxWidth().height(56.dp),
                 shape = RoundedCornerShape(16.dp),

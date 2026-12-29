@@ -50,6 +50,59 @@ class TimelineTest {
     }
 
     @Test
+    fun rangeWithoutHistoryOverlapRestartsPagingEvenWithAPendingRowInCommon() {
+        val timeline = Timeline()
+        for (i in 5..7) assertTrue(timeline.apply(events.getJSONObject(i)))
+        timeline.older(examples("http").getJSONObject(1))
+        assertNull(timeline.cursor)
+        val pending = JSONObject(events.getJSONObject(6).toString()).put("seq", 4)
+        pending
+            .getJSONObject("row")
+            .put("id", "pending:message")
+            .put("state", "pending")
+            .put("order", "zz005")
+        assertTrue(timeline.apply(pending))
+
+        val composite = "1780000000000:assistant-final:turn:part+1/&?"
+        val begin =
+            events.getJSONObject(5).put("seq", 700).put("from", "051").put("olderCursor", composite)
+        assertTrue(timeline.apply(begin))
+        val newest = events.getJSONObject(6).put("seq", 701)
+        newest.getJSONObject("row").put("id", "a:51").put("order", "051").put("state", "complete")
+        assertTrue(timeline.apply(newest))
+        assertTrue(timeline.apply(pending.put("seq", 702)))
+        assertEquals(listOf("a:0", "a:1", "pending:message"), timeline.rows().map { it.id })
+        assertNull(timeline.cursor)
+        assertTrue(timeline.apply(events.getJSONObject(7).put("seq", 703)))
+        assertEquals(listOf("a:51", "pending:message"), timeline.rows().map { it.id })
+        assertEquals(composite, timeline.cursor)
+
+        val page = examples("http").getJSONObject(1)
+        page.getJSONArray("rows").getJSONObject(0).put("id", "a:50").put("order", "050")
+        page.put("hasOlder", true).put("olderCursor", "1780000000000:assistant:earlier")
+        timeline.older(page)
+        assertEquals(listOf("a:50", "a:51", "pending:message"), timeline.rows().map { it.id })
+        assertEquals("1780000000000:assistant:earlier", timeline.cursor)
+    }
+
+    @Test
+    fun overlappingRangeKeepsLoadedPagesAndTheirCursor() {
+        val timeline = Timeline()
+        for (i in 5..7) assertTrue(timeline.apply(events.getJSONObject(i)))
+        val page = examples("http").getJSONObject(1)
+        page.put("hasOlder", true).put("olderCursor", "1780000000000:assistant:earlier")
+        timeline.older(page)
+        assertTrue(timeline.apply(events.getJSONObject(5).put("seq", 900).put("from", "001")))
+        val updated = events.getJSONObject(6).put("seq", 901)
+        updated.getJSONObject("row").put("body", "Finished").put("state", "complete")
+        assertTrue(timeline.apply(updated))
+        assertTrue(timeline.apply(events.getJSONObject(7).put("seq", 902)))
+        assertEquals(listOf("a:0", "a:1"), timeline.rows().map { it.id })
+        assertEquals("Finished", timeline.rows().last().body)
+        assertEquals("1780000000000:assistant:earlier", timeline.cursor)
+    }
+
+    @Test
     fun newerOperationsAndUnknownEnumsRemainForwardCompatible() {
         val timeline = Timeline()
         timeline.apply(events.getJSONObject(5))

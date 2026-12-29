@@ -12,6 +12,11 @@
         <meta-data android:name="firebase_messaging_installation_id_enabled" android:value="true"/>
         <meta-data android:name="firebase_messaging_auto_init_enabled" android:value="false"/>
         <meta-data android:name="firebase_analytics_collection_deactivated" android:value="true"/>
+        <!-- Credentials and notification settings are unavailable before the first unlock. -->
+        <service android:name="com.google.firebase.messaging.FirebaseMessagingService"
+            android:directBootAware="false" tools:replace="android:directBootAware" />
+        <service android:name="com.google.firebase.components.ComponentDiscoveryService"
+            android:directBootAware="false" tools:replace="android:directBootAware" />
         <service android:name=".PushService" android:exported="false">
             <intent-filter><action android:name="com.google.firebase.MESSAGING_EVENT"/></intent-filter>
         </service>

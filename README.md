@@ -32,7 +32,7 @@ For simultaneous Google push, update all servers to support notification routing
 
 ## Notifications and privacy
 
-Open the sliders on Conversations and choose **Enable notifications**. With the updated server, a final answer triggers one alert after five idle seconds. More work restarts the wait. Progress messages, tool calls and manual stops stay silent. Failures and permission denials can alert immediately. Tap an alert to open its chat. QiYan currently auto-declines blocked permissions, so there is no pending approval to accept.
+Open the sliders on Conversations and choose **Enable notifications**. With the updated server, a final answer triggers one alert after five idle seconds. More work restarts the wait. Progress messages, tool calls and manual stops stay silent. Failures and permission denials can alert immediately. Tap a live alert or a detailed push to open its chat. A generic push opens the server’s conversation list. QiYan currently auto-declines blocked permissions, so there is no pending approval to accept.
 
 In **Connection settings → Delivery**, choose a policy for this server.
 
@@ -47,9 +47,9 @@ The Web UI goes idle when hidden, unfocused or unused for two minutes. You can l
 
 - **Google push alerts** lets a disconnected phone receive a generic notification without a persistent connection. Google receives the installation ID, a random ID for this pairing, a random event ID and delivery metadata. Servers sharing a Firebase Android app can recognize the same installation ID. Open QiYan to reconnect over your private network.
 - **Rich notifications** adds the worker name, status and up to 160 characters of the last completed reply, including an ellipsis for long replies. Tap a detailed notification to open that conversation. The switch works with live alerts and Google push. Push details are encrypted for your phone before they go to Google. Enable this only if you are comfortable showing excerpts in Android notifications. Other apps with notification access can read displayed content. The app hides previews when the device is locked at delivery or **Require unlock** is enabled.
-- Enable **Background monitoring** for a persistent notification with current task status. The app keeps its VPN or HTTPS connection open after the activity closes. This costs battery. Tap **Stop monitoring** to end the service.
+- Enable **Background monitoring** for a persistent notification with current task status. The app keeps its VPN or HTTPS connection open after the activity closes. This costs battery. With monitoring off, the app closes its server connections when the activity stops. Google push can still deliver alerts. Tap **Stop monitoring** to end the service.
 - Recent alerts can catch up after a network interruption. Force-stopping the app, device restrictions, network loss or a server restart can delay or prevent delivery.
-- On Android 12 and up with control access, reply to a task alert or stop a single identified running task from the monitor when only one server is linked. These actions require device unlock. Use **Quiet hours**, individual conversation switches and Android's notification settings to control interruptions.
+- On Android 12 and up with control access, reply to a detailed live alert or stop a single identified running task from the monitor when only one server is linked. These actions require device unlock. Use **Quiet hours**, individual conversation switches and Android's notification settings to control interruptions.
 - On Android 11 and up with a secure screen lock, **Require unlock** gates the app behind biometrics or the device credential. It hides names in notifications and disables quick actions. The optional home screen widget shows task counts while connected.
 - Use **+** to choose an image or document. Confirm the upload before its server path is added to the draft. The limit is 32 MiB or the server limit, whichever is lower. A remote worker may not have access to the server's local files.
 
