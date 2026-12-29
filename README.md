@@ -12,9 +12,17 @@ These Android 17 emulator screenshots use synthetic conversations.
 
 The same APK works with every compatible QiYan server. You can pair without a Google account or a custom build. The operator can enable optional Google push on the server.
 
+## Install
+
+[Download the signed APK and its checksum](https://github.com/O123O/qiyan-android/releases/tag/v0.7.1). Verify the download with `sha256sum -c QiYan-0.7.1.apk.sha256` from the directory containing both files. To verify the signing certificate, run `apksigner verify --print-certs QiYan-0.7.1.apk` and compare its SHA-256 fingerprint with the release notes.
+
+**Switching from a locally signed preview** requires uninstalling it first. That clears local settings and pairings. Confirm you can open each server's Web UI, revoke the old pairing and pair again after installation. Keep using the same signing key for future in-place updates.
+
+For optional background push, the operator can [configure Firebase on the server](https://github.com/O123O/qiyan-bot/blob/main/docs/android.md#set-up-fcm-on-the-server). This guide includes the signing certificate SHA-1 for Google API key restrictions, a systemd drop-in and a delivery test. No custom APK or personal Firebase account is needed on the phone.
+
 ## Connect
 
-1. Run a [QiYan server with Linked devices](https://github.com/O123O/qiyan-bot/blob/main/docs/development/client-api-running.md). Sign into the Web UI at an HTTPS origin the phone can reach. Keep the listener private. Upgrading from 0.2 clears the app's saved Web UI token on launch. Pair again using the new server.
+1. Run a [QiYan server 1.12.0 or later](https://github.com/O123O/qiyan-bot/blob/main/docs/android.md). Sign into the Web UI at an HTTPS origin the phone can reach. Keep the listener private. Upgrading from 0.2 clears the app's saved Web UI token on launch. Pair again using the new server.
 2. In the Web UI open **Linked devices** and choose **Link a phone**. In the app tap **Scan QR code** or use **Enter pairing code** with the copied invitation. It expires after 60 seconds. Confirm the server address. Allow access to local addresses on Android 17 when needed.
 3. Compare the code on both screens. If it matches, choose **Read only** or **Chat & worker controls** in the browser and approve within two minutes. Control access lets the phone instruct agents, upload files, preview project files and recent uploads, change goals and interrupt work.
 4. Choose a name and color for this server or keep the defaults. Open QiYan for assistant chat or select a project session. Use `@nickname message` from the assistant to address a worker. The target button controls project goals. The square stops current work. Trace appears for Cursor and Pi sessions.
@@ -69,11 +77,11 @@ Use JDK 17, Android SDK platform 37.0 and Build Tools 36.0.0 or the versions pro
 adb install -r app/build/outputs/apk/preview/app-preview.apk
 ```
 
-The APK contains no project-specific Firebase settings. The build ignores local `google-services.json` files. Operators who want Google push can [configure their own Firebase project on the server](https://github.com/O123O/qiyan-bot/blob/main/docs/development/client-api-running.md#optional-google-push). Keep the service account key on the server.
+The APK contains no project-specific Firebase settings. The build ignores local `google-services.json` files. Operators who want Google push can [configure their own Firebase project on the server](https://github.com/O123O/qiyan-bot/blob/main/docs/android.md#set-up-fcm-on-the-server). Keep the service account key on the server.
 
 After pairing, enable **Google push alerts** in connection settings on a phone with Google Play services. If you upgrade from a project-specific build, reconnect and enable push again. When the server's Firebase settings change the app clears its previous registration and asks you to opt in again. Older servers without Android settings still support direct notifications and monitoring.
 
-The optimized preview uses the local debug signing key. Reuse the same key for in-place updates. Distribution signing and store publication are separate.
+The optimized preview uses the local debug signing key. GitHub releases use a dedicated release key. The two builds cannot update each other in place.
 
 ## Reproduce the app test
 
