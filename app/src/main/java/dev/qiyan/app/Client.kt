@@ -1,7 +1,10 @@
 package dev.qiyan.app
 
 import android.app.*
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.provider.Settings
 import androidx.compose.runtime.*
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -127,6 +130,25 @@ class Client(private val app: QiYanApp, val route: String) {
         } else if (suspended) link = Link.Connecting
     }
 
+    // A network handle survives activity/process restarts, but can be reused after boot.
+    // Missing network information simply disables reuse on the next sign-in.
+    private fun wifiNetwork(): String? = runCatching {
+        val cm = app.getSystemService(ConnectivityManager::class.java)
+        val net = cm.activeNetwork ?: return null
+        val caps = cm.getNetworkCapabilities(net) ?: return null
+        if (
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        )
+            return null
+        val boot = Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT)
+        "$boot:${net.networkHandle}"
+    }
+        .getOrNull()
+
+    var lookupFailed by mutableStateOf(false)
+        private set
+
     fun pair(invite: Invitation) {
         if (link != Link.Setup) return
         if (app.clients.any { it !== this && it.server == invite.origin }) {
@@ -139,7 +161,14 @@ class Client(private val app: QiYanApp, val route: String) {
         val alias = "qiyan-" + UUID.randomUUID()
         authentication = clientScope.launch {
             try {
-                http = withContext(Dispatchers.IO) { baseHttp.withCertificate(invite.certificate) }
+                http =
+                    withContext(Dispatchers.IO) {
+                        baseHttp.sessionTransport(
+                            invite.origin,
+                            invite.certificate,
+                            network = ::wifiNetwork,
+                        )
+                    }
                 val (identity, code) =
                     withContext(Dispatchers.IO) { vault.claim(http, invite, alias) }
                 fingerprint = code
@@ -158,6 +187,8 @@ class Client(private val app: QiYanApp, val route: String) {
                 throw e
             } catch (_: AccessDenied) {
                 reject("Pairing expired or was declined. Generate a new code.")
+            } catch (_: java.net.UnknownHostException) {
+                reject("Cannot find the server name. Check Wi-Fi or VPN and the server hostname.")
             } catch (_: Exception) {
                 reject("Unable to pair. Check the address, certificate and server version.")
             } finally {
@@ -167,7 +198,8 @@ class Client(private val app: QiYanApp, val route: String) {
     }
 
     private fun authenticated(identity: Identity, grant: Grant) {
-        vault.save(identity, grant)
+        vault.save(identity, grant, http.localPeerHint)
+        lookupFailed = false
         if (route !in app.routes && app.visible(this)) pendingInteraction = true
         app.linked(this)
         readOnly = grant.readOnly
@@ -200,6 +232,7 @@ class Client(private val app: QiYanApp, val route: String) {
         pushUpdating = false
         pushAgain = false
         vault.clear()
+        lookupFailed = false
         fingerprint = ""
         server = ""
         readOnly = true
@@ -249,10 +282,15 @@ class Client(private val app: QiYanApp, val route: String) {
         val identity = vault.identity() ?: return forget()
         authentication = clientScope.launch {
             try {
-                if (identity.certificate != null && http === baseHttp)
+                if (identity.certificate != null)
                     http =
                         withContext(Dispatchers.IO) {
-                            baseHttp.withCertificate(identity.certificate)
+                            baseHttp.sessionTransport(
+                                identity.origin,
+                                identity.certificate,
+                                vault.peerHint,
+                                ::wifiNetwork,
+                            )
                         }
                 val grant =
                     withContext(Dispatchers.IO) { vault.grant(http, identity) }
@@ -263,6 +301,10 @@ class Client(private val app: QiYanApp, val route: String) {
             } catch (_: AccessDenied) {
                 reject("Device access has ended. Pair again in Linked devices.")
             } catch (e: Exception) {
+                // An address can change while Wi-Fi stays connected. The existing
+                // reconnect cycle must resolve it afresh after an unsuccessful login.
+                vault.forgetPeer()
+                lookupFailed = e is java.net.UnknownHostException
                 if (
                     identity.certificate != null &&
                         (e is javax.net.ssl.SSLException ||
@@ -364,7 +406,7 @@ class Client(private val app: QiYanApp, val route: String) {
                         t: Throwable,
                         response: Response?,
                     ) {
-                        failed(webSocket, false)
+                        failed(webSocket, false, t is java.net.UnknownHostException)
                     }
                 },
             )
@@ -381,9 +423,10 @@ class Client(private val app: QiYanApp, val route: String) {
         if (selected && linked) app.current?.error = "$name · $message" else error = message
     }
 
-    private fun failed(ws: WebSocket, unauthorized: Boolean) {
+    private fun failed(ws: WebSocket, unauthorized: Boolean, dnsError: Boolean = false) {
         clientScope.launch {
             if (ws !== socket) return@launch
+            lookupFailed = dnsError
             if (unauthorized) {
                 reject("This phone was unlinked. Pair again in Linked devices.")
                 return@launch

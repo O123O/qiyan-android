@@ -182,7 +182,11 @@ fun ServerPicker(client: Client, modifier: Modifier = Modifier) {
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         Text(
-                                            if (entry.online) "Online" else "Reconnecting…",
+                                            when {
+                                                entry.online -> "Online"
+                                                entry.lookupFailed -> "Cannot resolve server name"
+                                                else -> "Reconnecting…"
+                                            },
                                             fontSize = 13.sp,
                                             color = colors.onSurfaceVariant,
                                         )

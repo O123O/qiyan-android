@@ -360,7 +360,13 @@ private fun Conversations(client: Client) {
             ) {
                 Box(Modifier.weight(1f)) { ServerPicker(client) }
                 Spacer(Modifier.width(10.dp))
-                Status(if (client.online) "online" else "reconnecting")
+                Status(
+                    when {
+                        client.online -> "online"
+                        client.lookupFailed -> "DNS failed"
+                        else -> "reconnecting"
+                    }
+                )
                 Spacer(Modifier.width(4.dp))
                 IconButton(
                     onClick = {
@@ -699,7 +705,8 @@ private fun Chat(client: Client, s: Session) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    if (!client.online) "Reconnecting…"
+                    if (client.lookupFailed) "Cannot resolve server name"
+                    else if (!client.online) "Reconnecting…"
                     else
                         listOf(client.name, s.status, s.model.ifBlank { s.provider }, s.effort)
                             .filter { it.isNotEmpty() }

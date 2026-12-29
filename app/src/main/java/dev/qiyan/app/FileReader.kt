@@ -104,7 +104,13 @@ internal suspend fun Call.readFile(thumbnail: Boolean, raw: Boolean): FileResult
         enqueue(
             object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    cont.resume(unavailable)
+                    cont.resume(
+                        if (e is java.net.UnknownHostException)
+                            FileResult.Failed(
+                                "Cannot resolve server name. Check your Wi-Fi or VPN."
+                            )
+                        else unavailable
+                    )
                 }
 
                 override fun onResponse(call: Call, response: Response) {

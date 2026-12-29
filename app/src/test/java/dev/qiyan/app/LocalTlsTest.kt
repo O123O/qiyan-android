@@ -31,7 +31,7 @@ class LocalTlsTest {
                     "-dname",
                     "CN=localhost",
                     "-ext",
-                    "SAN=dns:localhost",
+                    "SAN=dns:localhost,dns:workstation.local",
                     "-keystore",
                     file.path,
                     "-storepass",
@@ -109,5 +109,83 @@ class LocalTlsTest {
         assertThrows(IOException::class.java) { call(der, "127.0.0.1") }
         assertThrows(IOException::class.java) { call(cert(store()), "localhost") }
         assertThrows(IOException::class.java) { call(null, "localhost") }
+    }
+
+    @Test
+    fun pinnedLocalPreviewUsesVerifiedPeerAcrossIdleAndSameWifiReopen() {
+        val keys = store()
+        val km = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+        km.init(keys, "fixture".toCharArray())
+        val tls = SSLContext.getInstance("TLS").apply { init(km.keyManagers, null, null) }
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val dns =
+            object : okhttp3.Dns {
+                var calls = 0
+
+                override fun lookup(hostname: String): List<InetAddress> {
+                    if (++calls > 1) throw java.net.UnknownHostException()
+                    return listOf(loopback)
+                }
+            }
+        val base = OkHttpClient.Builder().dns(dns).retryOnConnectionFailure(false).build()
+        val pin = cert(keys)
+        tls.serverSocketFactory.createServerSocket(0, 4, loopback).use { server ->
+            val origin = "https://workstation.local:${server.localPort}"
+            val request =
+                Request.Builder().url("$origin/api/v1/conversations/worker:test/preview").build()
+            val sizes = listOf(32, 64 * 1024, 128 * 1024, 70000)
+            val sender =
+                thread(isDaemon = true) {
+                    for (size in sizes) {
+                        server.accept().use { peer ->
+                            peer.soTimeout = 5000
+                            val input = peer.getInputStream().bufferedReader()
+                            while (!input.readLine().isNullOrEmpty()) {}
+                            val output = peer.getOutputStream()
+                            // Force a fresh TCP/TLS connection for every file, like an expired pool
+                            // entry.
+                            output.write(
+                                ("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: $size\r\n" +
+                                        "X-QiYan-Kind: text\r\nX-QiYan-Truncated: 0\r\n\r\n")
+                                    .toByteArray()
+                            )
+                            output.write(ByteArray(size) { 97 })
+                            output.flush()
+                        }
+                    }
+                }
+            val session = base.sessionTransport(origin, pin) { "boot:wifiA" }
+            assertNull(session.localPeerHint)
+            for ((index, size) in sizes.withIndex()) {
+                val transport =
+                    if (index == sizes.lastIndex) {
+                        base.sessionTransport(origin, pin, requireNotNull(session.localPeerHint)) {
+                            "boot:wifiA"
+                        }
+                    } else session
+                transport.newCall(request).execute().use {
+                    val file = readPreview(it, false, true) as FileResult.Ready
+                    assertEquals(size, file.bytes.size)
+                }
+            }
+            sender.join(5000)
+            assertEquals(1, dns.calls)
+            assertThrows(java.net.UnknownHostException::class.java) {
+                session.dns.lookup("other.local")
+            }
+            assertThrows(java.net.UnknownHostException::class.java) {
+                base.sessionTransport(origin, pin).newCall(request).execute().close()
+            }
+            val hint = requireNotNull(session.localPeerHint)
+            assertNull(base.sessionTransport(origin, pin, hint) { "boot:wifiB" }.localPeerHint)
+            assertNull(base.sessionTransport(origin, pin, hint) { "reboot:wifiA" }.localPeerHint)
+            assertNull(base.sessionTransport(origin, pin, hint).localPeerHint)
+            assertNull(
+                base.sessionTransport(origin, pin, "boot:wifiA/bad") { "boot:wifiA" }.localPeerHint
+            )
+            assertSame(base, base.sessionTransport(origin, null))
+            assertSame(dns, base.sessionTransport("https://example.org", pin).dns)
+            assertEquals(3, dns.calls)
+        }
     }
 }

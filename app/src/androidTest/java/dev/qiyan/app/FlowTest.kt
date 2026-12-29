@@ -378,11 +378,22 @@ class FlowTest {
         val styled = highlightedSource(code, false)
         assertEquals(
             2,
-            styled.getSpans(0, code.length, android.text.style.ForegroundColorSpan::class.java).size,
+            styled
+                .getSpans(0, code.length, android.text.style.ForegroundColorSpan::class.java)
+                .size,
         )
         tap("Close preview")
         previewUpload("notes.txt", "A plain text preview")
         awaitText("A plain text preview")
+        tap("Close preview")
+        // Cross both the renderer chunk boundary and the server preview limit.
+        val large =
+            "# Large document\n\n" + "Preview content with a full line of plain text. ".repeat(3200)
+        previewUpload("large.md", large)
+        awaitText("Show source")
+        awaitText("Partial preview · beginning of file only")
+        ui.onNodeWithText("Show source").performClick()
+        awaitText(large.take(128 * 1024))
         tap("Close preview")
         open("missing.txt")
         awaitText("Retry")

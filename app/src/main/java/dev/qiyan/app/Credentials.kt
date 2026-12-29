@@ -159,7 +159,14 @@ class Credentials(context: Context, route: String = context.hosts.active()) {
         )
     }
 
-    fun save(identity: Identity, grant: Grant) {
+    internal val peerHint
+        get() = prefs.getString("wifiPeer", null)
+
+    internal fun forgetPeer() {
+        if (peerHint != null) prefs.edit { remove("wifiPeer") }
+    }
+
+    fun save(identity: Identity, grant: Grant, peer: String? = null) {
         prefs.edit {
             clear()
             putString("origin", identity.origin)
@@ -167,6 +174,7 @@ class Credentials(context: Context, route: String = context.hosts.active()) {
             putString("device", identity.id)
             putString("alias", identity.alias)
             putBoolean("read", grant.readOnly)
+            putString("wifiPeer", peer)
         }
     }
 
