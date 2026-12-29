@@ -8,6 +8,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 
@@ -62,7 +63,7 @@ class Client(private val app: QiYanApp, val route: String) {
     private var subscription = ""
     private var timeline = Timeline()
     private var requested = ""
-    private val drafts = mutableStateMapOf<String, Draft>()
+    private val drafts = mutableStateMapOf<String, EditorDraft>()
     private var pendingOpen: Pair<String, String?>? = null
     private var suspended = route in app.routes
     private var connectedAt: Long? = null
@@ -103,11 +104,17 @@ class Client(private val app: QiYanApp, val route: String) {
     var trace by mutableStateOf<String?>(null)
     private var traceRequest = 0L
     private var pageRequest = 0L
+    internal val editor
+        get() = drafts[selected?.key]
+
     val draft: String
         get() = drafts[selected?.key]?.text.orEmpty()
 
     fun editDraft(session: Session, value: String) {
-        if (session.matches(selected) && !readOnly) drafts[session.key] = Draft(value)
+        if (session.matches(selected) && !readOnly)
+            editor?.let {
+                it.replace(value)
+            }
     }
 
     val online
@@ -200,6 +207,7 @@ class Client(private val app: QiYanApp, val route: String) {
         sessions = emptyList()
         sending = false
         uploading = false
+        drafts.values.forEach { it.clear() }
         drafts.clear()
         token = ""
         requested = ""
@@ -398,6 +406,7 @@ class Client(private val app: QiYanApp, val route: String) {
 
     fun select(session: Session?) {
         pendingOpen = null
+        if (session != null) drafts.getOrPut(session.key) { EditorDraft() }
         selected = session
         rendering?.cancel()
         timeline = Timeline()
@@ -459,7 +468,7 @@ class Client(private val app: QiYanApp, val route: String) {
                 val next = e.getJSONArray("conversations").sessions()
                 val mappings = next.associate { it.key to it.mapping }
                 for (previous in sessions) if (mappings[previous.key] != previous.mapping)
-                    drafts.remove(previous.key)
+                    drafts.remove(previous.key)?.clear()
                 sessions = next
                 alerts.service?.refresh()
                 StatusWidget.render(app)
@@ -680,54 +689,111 @@ class Client(private val app: QiYanApp, val route: String) {
         return if (valid()) result else ended
     }
 
+    internal fun paste(session: Session, uri: Uri, grant: Any) {
+        val draft = editor ?: return
+        if (
+            uri.scheme != "content" ||
+                readOnly ||
+                app.current !== this ||
+                !session.matches(selected)
+        )
+            return
+        stageImage(
+            app,
+            clientScope,
+            draft,
+            uri,
+            grant,
+            current = { drafts[session.key] === draft && !readOnly },
+        )
+    }
+
+    private suspend fun uploadFile(name: String, data: RequestBody): String? {
+        val req = request("/api/upload?name=" + Uri.encode(name)).post(data).build()
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                http.newCall(req).execute().use {
+                    if (!it.isSuccessful) return@use null
+                    JSONObject(it.body!!.string()).getString("path").takeIf(String::isNotBlank)
+                }
+            }
+                .getOrNull()
+        }
+    }
+
     fun upload(session: Session, uri: Uri, name: String) {
-        if (uploading || !online || selected != session) return
+        if (uploading || sending || readOnly || !online || !session.matches(selected)) return
+        val target = editor ?: return
         val current = generation
-        val req = request("/api/upload?name=" + Uri.encode(name)).post(Attachment(app, uri)).build()
         uploading = true
         clientScope.launch {
-            val path =
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        http.newCall(req).execute().use {
-                            if (!it.isSuccessful) return@use null
-                            JSONObject(it.body!!.string()).getString("path")
-                        }
-                    }
-                        .getOrNull()
-                }
+            val path = uploadFile(name, Attachment(app, uri))
             if (current != generation) return@launch
             uploading = false
-            if (path.isNullOrBlank())
+            if (path == null)
                 error =
                     "Upload failed. Check access and file size (up to 32 MiB or your server limit)."
-            else if (sessions.none { it.key == session.key && it.mapping == session.mapping })
+            else if (drafts[session.key] !== target)
                 error = "The session changed. File path omitted."
-            else
-                drafts[session.key] =
-                    Draft(
-                        listOf(drafts[session.key]?.text.orEmpty().trimEnd(), path)
-                            .filter { it.isNotBlank() }
-                            .joinToString(" ")
-                    )
+            else {
+                target.replace(
+                    listOf(target.text.trimEnd(), path).filter { it.isNotBlank() }.joinToString(" ")
+                )
+            }
         }
     }
 
     fun send(session: Session) {
         if (!online || readOnly || sending || uploading || !session.matches(selected)) return
-        val original = drafts[session.key] ?: return
-        if (original.text.isBlank()) return
+        val original = editor ?: return
+        original.problem = null
+        val revision = original.revision
+        val text = original.text
+        val images = original.images.toList()
+        if (original.pending > 0 || (text.isBlank() && images.isEmpty())) return
         sending = true
-        action(
-            "/api/v1/conversations/${session.key}/messages",
-            session.messageBody(original),
-            onRejected = {
-                // A recorded rejection is final for that ID. A deliberate retry is a new send.
-                if (drafts[session.key] === original) drafts[session.key] = Draft(original.text)
-            },
-        ) {
-            sending = false
-            if (it?.optBoolean("ok") == true) drafts.acknowledge(session.key, original)
+        val current = generation
+        clientScope.launch {
+            for (image in images) {
+                if (image.uploaded == null) {
+                    val path =
+                        uploadFile(
+                            image.name,
+                            image.file.asRequestBody("application/octet-stream".toMediaType()),
+                        )
+                    if (generation != current) return@launch
+                    image.uploaded = path
+                    if (
+                        path == null ||
+                            drafts[session.key] !== original ||
+                            sessions.none { session.matches(it) } ||
+                            readOnly
+                    ) {
+                        sending = false
+                        original.problem =
+                            if (path == null)
+                                "Image upload failed. Check your connection and server size limit."
+                            else "Conversation changed. Message not sent."
+                        return@launch
+                    }
+                }
+            }
+            val body =
+                (listOf(text.trimEnd()) + images.map { requireNotNull(it.uploaded) })
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n")
+            val payload = original.submission?.takeIf { it.text == body } ?: Draft(body)
+            if (original.revision == revision) original.submission = payload
+            action(
+                "/api/v1/conversations/${session.key}/messages",
+                session.messageBody(payload),
+                onRejected = { original.submission = null },
+            ) {
+                sending = false
+                if (it?.optBoolean("ok") == true && drafts[session.key] === original) {
+                    original.acknowledge(revision, images)
+                }
+            }
         }
     }
 
@@ -776,6 +842,8 @@ class Client(private val app: QiYanApp, val route: String) {
     }
 
     fun dispose() {
+        drafts.values.forEach { it.clear() }
+        drafts.clear()
         clientScope.cancel()
         close()
         http.dispatcher.cancelAll()

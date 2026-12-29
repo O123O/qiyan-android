@@ -50,7 +50,7 @@ fun Attach(client: Client, session: Session) {
     val resolver = activity.contentResolver
     IconButton(
         onClick = { activity.chooseDocument(client, session) },
-        enabled = client.online && !client.uploading,
+        enabled = client.online && !client.uploading && !client.sending,
     ) {
         if (client.uploading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
         else Icon(Icons.Default.Add, contentDescription = "Attach file or image")
@@ -106,7 +106,7 @@ fun Attach(client: Client, session: Session) {
                         client.upload(session, uri, name)
                     dismiss()
                 },
-                enabled = client.online && !client.uploading,
+                enabled = client.online && !client.uploading && !client.sending,
             ) {
                 Text("Upload")
             }

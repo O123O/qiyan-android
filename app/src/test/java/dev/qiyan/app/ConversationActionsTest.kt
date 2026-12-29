@@ -56,14 +56,14 @@ class ConversationActionsTest {
 
     @Test
     fun delayedSuccessLeavesNewDraftsIntactEvenWithIdenticalText() {
-        val sent = Draft("run")
-        val drafts = mutableMapOf(worker.key to sent, "qiyan" to Draft("other"))
-        val replacement = Draft("run")
-        drafts[worker.key] = replacement
-        drafts.acknowledge(worker.key, sent)
-        assertSame(replacement, drafts[worker.key])
-        drafts.acknowledge(worker.key, replacement)
-        assertFalse(drafts.containsKey(worker.key))
-        assertEquals("other", drafts["qiyan"]?.text)
+        val editor = EditorDraft()
+        editor.replace("run")
+        val revision = editor.revision
+        editor.replace("other")
+        editor.replace("run")
+        editor.acknowledge(revision, emptyList())
+        assertEquals("run", editor.text)
+        editor.acknowledge(editor.revision, emptyList())
+        assertEquals("", editor.text)
     }
 }

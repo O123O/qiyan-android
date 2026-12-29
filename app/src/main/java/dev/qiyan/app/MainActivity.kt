@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.*
@@ -32,8 +33,10 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.semantics
@@ -764,7 +767,7 @@ private fun Chat(client: Client, s: Session) {
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
                 items(client.rows.asReversed(), key = { it.id }, contentType = { it.role }) { row ->
-                    Bubble(row, s, client, viewer)
+                    Bubble(row, s, client, viewer, scroll, row.id == last)
                 }
                 if (client.history)
                     item("older") {
@@ -822,11 +825,18 @@ private fun Chat(client: Client, s: Session) {
 private val markup = setOf('*', '_', '#', '>', '~', '`', '[', '\n', '\\')
 
 @Composable
-internal fun Paragraph(body: String, open: ((Destination) -> Unit)?, code: Boolean = false) {
+internal fun Paragraph(
+    body: String,
+    open: ((Destination) -> Unit)?,
+    code: Boolean = false,
+    plain: Boolean = false,
+) {
+    val links = remember(body, open != null) { open != null && inlineReferences(body).isNotEmpty() }
     val dark = isSystemInDarkTheme()
-    val tokens = remember(body, code) { if (code) emptyList() else inlineFormulas(body) }
+    val tokens = remember(body, code) { if (code || plain) emptyList() else inlineFormulas(body) }
     if (
-        tokens.isNotEmpty() &&
+        !links &&
+            tokens.isNotEmpty() &&
             remember(body) {
                 var start = 0
                 tokens.all { formula ->
@@ -840,21 +850,16 @@ internal fun Paragraph(body: String, open: ((Destination) -> Unit)?, code: Boole
         return
     }
     val layout = inlineLayout(body, tokens, dark)
-    if (layout == null && !remember(body) { body.any { it in markup } }) {
+    if (!links && layout == null && (plain || !remember(body) { body.any { it in markup } })) {
         SelectionContainer { Text(body, fontSize = 16.sp, lineHeight = 24.sp) }
         return
     }
     val color = colors.onSurface.toArgb()
     val renderer = LocalMarkdown.current
+    val linkColor = colors.primary.toArgb()
     val openLatest by rememberUpdatedState(open)
     AndroidView(
-        factory = {
-            TextView(it).apply {
-                textSize = 16f
-                setLineSpacing(0f, 1.25f)
-                setTextIsSelectable(true)
-            }
-        },
+        factory = { MessageText(it) },
         modifier =
             Modifier.fillMaxWidth()
                 .then(
@@ -865,37 +870,26 @@ internal fun Paragraph(body: String, open: ((Destination) -> Unit)?, code: Boole
         onReset = { it.tag = null },
         update = { view ->
             view.setTextColor(color)
-            if (view.tag != (layout ?: body)) {
+            view.setLinkTextColor(linkColor)
+            val signature = listOf(layout ?: body, plain, open != null, dark)
+            if (view.tag != signature) {
                 // Do not dispatch arbitrary schemes or open files from agent output.
                 val formatted =
                     android.text.SpannableStringBuilder(
-                        renderer.toMarkdown(layout?.prepare() ?: body)
+                        if (plain) body
+                        else
+                            renderer.toMarkdown(
+                                if (code) body else imageLabels(layout?.prepare() ?: body)
+                            )
                     )
                 layout?.restore(formatted)
                 val styled = android.text.SpannableString(formatted)
-                styled
-                    .getSpans(0, styled.length, android.text.style.ClickableSpan::class.java)
-                    .forEach { span ->
-                        val start = styled.getSpanStart(span)
-                        val end = styled.getSpanEnd(span)
-                        styled.removeSpan(span)
-                        val dest =
-                            (span as? android.text.style.URLSpan)?.url?.let { destination(it) }
-                        if (dest != null && open != null && start < end)
-                            styled.setSpan(
-                                object : android.text.style.ClickableSpan() {
-                                    override fun onClick(widget: android.view.View) {
-                                        openLatest?.invoke(dest)
-                                    }
-                                },
-                                start,
-                                end,
-                                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                            )
-                    }
+                styled.linkDestinations(
+                    if (open == null) null else { target -> openLatest?.invoke(target) }
+                )
                 highlight(styled, dark)
                 view.text = styled
-                view.tag = layout ?: body
+                view.tag = signature
             }
         },
     )
@@ -903,75 +897,108 @@ internal fun Paragraph(body: String, open: ((Destination) -> Unit)?, code: Boole
 
 @Composable
 private fun Composer(client: Client, s: Session, onSend: () -> Unit) {
+    val editor = client.editor ?: return
     Surface(
         Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
         color = colors.surfaceContainer,
         border = BorderStroke(1.dp, colors.outlineVariant),
         shape = RoundedCornerShape(28.dp),
     ) {
-        Row(
-            Modifier.padding(4.dp),
-            verticalAlignment = Alignment.Bottom,
-        ) {
-            Attach(client, s)
-            BasicTextField(
-                value = client.draft,
-                onValueChange = { client.editDraft(s, it) },
-                modifier =
-                    Modifier.weight(1f)
-                        .testTag("composer")
-                        .padding(end = 8.dp, top = 12.dp, bottom = 12.dp),
-                maxLines = 6,
-                cursorBrush = SolidColor(colors.primary),
-                textStyle =
-                    TextStyle(fontSize = 16.sp, lineHeight = 24.sp, color = colors.onSurface),
-                decorationBox = { field ->
-                    Box {
-                        if (client.draft.isEmpty())
-                            Text(
-                                "Message ${s.title}",
-                                color = muted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        field()
-                    }
-                },
-            )
-            FilledIconButton(
-                enabled =
-                    client.online &&
-                        !client.uploading &&
-                        !client.sending &&
-                        client.draft.isNotBlank(),
-                onClick = onSend,
-                colors =
-                    IconButtonDefaults.filledIconButtonColors(
-                        contentColor = colors.onPrimary,
-                        disabledContainerColor = colors.secondaryContainer,
-                        disabledContentColor = muted,
-                    ),
+        Column {
+            PastedImages(editor, client.sending)
+            Row(
+                Modifier.padding(4.dp),
+                verticalAlignment = Alignment.Bottom,
             ) {
-                if (client.sending)
-                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                else Glyph(Symbol.Up, "Send")
+                Attach(client, s)
+                BasicTextField(
+                    state = editor.field,
+                    inputTransformation = editor.trackChanges,
+                    modifier =
+                        Modifier.weight(1f)
+                            .testTag("composer")
+                            .receiveImages(client, s)
+                            .padding(end = 8.dp, top = 12.dp, bottom = 12.dp),
+                    lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
+                    cursorBrush = SolidColor(colors.primary),
+                    textStyle =
+                        TextStyle(fontSize = 16.sp, lineHeight = 24.sp, color = colors.onSurface),
+                    decorator = { field ->
+                        Box {
+                            if (client.draft.isEmpty())
+                                Text(
+                                    "Message ${s.title}",
+                                    color = muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            field()
+                        }
+                    },
+                )
+                FilledIconButton(
+                    enabled =
+                        client.online &&
+                            !client.uploading &&
+                            !client.sending &&
+                            editor.pending == 0 &&
+                            (client.draft.isNotBlank() || editor.images.isNotEmpty()),
+                    onClick = onSend,
+                    colors =
+                        IconButtonDefaults.filledIconButtonColors(
+                            contentColor = colors.onPrimary,
+                            disabledContainerColor = colors.secondaryContainer,
+                            disabledContentColor = muted,
+                        ),
+                ) {
+                    if (client.sending)
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    else Glyph(Symbol.Up, "Send")
+                }
             }
         }
     }
 }
 
 @Composable
-private fun Bubble(row: Row, s: Session, client: Client, viewer: Viewer) {
+private fun Bubble(
+    row: Row,
+    s: Session,
+    client: Client,
+    viewer: Viewer,
+    scroll: LazyListState,
+    latest: Boolean,
+) {
     val source =
         if (!s.worker && row.author.isNotBlank())
             client.sessions.find { it.key == "worker:" + row.author } ?: s
         else s
     var showSource by remember(row.id) { mutableStateOf(false) }
+    // The list is reversed. Preserve the distance from the bottom of the viewport
+    // to this row's header, even when the new representation is much shorter.
+    var anchor by remember(row.id) { mutableStateOf<Pair<Int, Int>?>(null) }
+    var floor by remember(row.id, latest) { mutableIntStateOf(0) }
+    if (anchor != null)
+        LaunchedEffect(showSource, latest) {
+            // A same-height toggle has no size callback. Never carry its anchor into later edits.
+            withFrameNanos {}
+            withFrameNanos {}
+            anchor = null
+        }
     val mine = row.role == "you"
     val agent = row.role == "agent"
     val time = remember(row.at) { row.at.shortTime() }
     Column(
-        Modifier.fillMaxWidth(),
+        Modifier.fillMaxWidth()
+            .heightIn(min = with(LocalDensity.current) { floor.toDp() })
+            .onSizeChanged { size ->
+                val (index, top) = anchor ?: return@onSizeChanged
+                anchor = null
+                if (
+                    scroll.layoutInfo.visibleItemsInfo.any { it.key == row.id && it.index == index }
+                )
+                    scroll.requestScrollToItem(index, size.height - top)
+            },
         horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
     ) {
         if (agent) {
@@ -1011,7 +1038,15 @@ private fun Bubble(row: Row, s: Session, client: Client, viewer: Viewer) {
                 }
                 if (row.state != "streaming") {
                     IconButton(
-                        onClick = { showSource = !showSource },
+                        onClick = {
+                            val item = scroll.layoutInfo.visibleItemsInfo.find { it.key == row.id }
+                            if (item != null) {
+                                val top = item.offset + item.size
+                                anchor = item.index to top
+                                floor = if (item.index == 0) top.coerceAtLeast(0) else 0
+                            }
+                            showSource = !showSource
+                        },
                         modifier = Modifier.size(40.dp),
                     ) {
                         Glyph(
@@ -1028,7 +1063,7 @@ private fun Bubble(row: Row, s: Session, client: Client, viewer: Viewer) {
             if (showSource) SourceText(row.body)
             else if (row.state == "streaming")
                 SelectionContainer { Text(row.body, fontSize = 16.sp, lineHeight = 24.sp) }
-            else Markdown(row.body) { viewer.open(source, it) }
+            else MessageContent(viewer, source, row.body)
             if (row.status in setOf("failed", "interrupted"))
                 Text(row.status, color = colors.error, fontSize = 13.sp)
         } else if (mine) {
@@ -1037,14 +1072,8 @@ private fun Bubble(row: Row, s: Session, client: Client, viewer: Viewer) {
                 shape = RoundedCornerShape(20.dp, 20.dp, 5.dp, 20.dp),
                 modifier = Modifier.fillMaxWidth(.88f).wrapContentWidth(Alignment.End),
             ) {
-                SelectionContainer {
-                    Text(
-                        row.body,
-                        Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                        fontSize = 16.sp,
-                        lineHeight = 23.sp,
-                        color = colors.onSurface,
-                    )
+                Box(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    MessageContent(viewer, source, row.body, plain = true)
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1060,7 +1089,6 @@ private fun Bubble(row: Row, s: Session, client: Client, viewer: Viewer) {
             SelectionContainer { Text(row.body, color = muted, fontSize = 14.sp) }
             CopyMessage(row.body)
         }
-        if (!showSource && row.state == "complete") References(viewer, source, row.body)
     }
 }
 

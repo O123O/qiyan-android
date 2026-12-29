@@ -106,6 +106,8 @@ class QiYanApp : Application() {
     override fun onCreate() {
         super.onCreate()
         if (android.os.Build.VERSION.SDK_INT >= 28 && android.os.Process.isIsolated()) return
+        // Drafts live in memory only. Remove private image copies left by process death.
+        pasteCache().listFiles()?.forEach { it.delete() }
         val old = getSharedPreferences("alerts", MODE_PRIVATE)
         if (!index.contains("routes")) {
             val saved = if (Credentials(this, primary).identity() != null) primary else ""

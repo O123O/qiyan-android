@@ -29,6 +29,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.net.toUri
@@ -217,27 +218,24 @@ internal fun FileActions(viewer: Viewer, session: Session) {
 }
 
 @Composable
-internal fun References(viewer: Viewer, session: Session, body: String) {
-    val refs = remember(body) { destinations(body) }
-    if (refs.isEmpty()) return
-    var inline = 0
-    for (ref in refs) {
-        if (ref is Destination.File && viewer.client.readOnly) continue
-        if (
-            ref is Destination.File && ref.isImage && session.key == viewer.chat.key && inline++ < 4
-        ) {
-            val target = FileTarget(session.key, session.mapping, ref)
+internal fun MessageContent(
+    viewer: Viewer,
+    session: Session,
+    body: String,
+    plain: Boolean = false,
+) {
+    val thumbnails = !viewer.client.readOnly && session.key == viewer.chat.key
+    val parts =
+        remember(body, thumbnails) {
+            if (thumbnails) messagePieces(body) else listOf(MessagePiece(body, emptyList()))
+        }
+    parts.forEachIndexed { index, part ->
+        if (index > 0) Spacer(Modifier.height(8.dp))
+        val open = { dest: Destination -> viewer.open(session, dest) }
+        if (plain) Paragraph(part.text, open, plain = true) else Markdown(part.text, open)
+        for (file in part.images) {
+            val target = FileTarget(session.key, session.mapping, file)
             key(target) { InlineImage(viewer, target, session) }
-        } else {
-            val web = ref as? Destination.Web
-            val label = web?.host ?: (ref as Destination.File).path
-            AssistChip(
-                onClick = { viewer.open(session, ref) },
-                label = {
-                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                },
-                leadingIcon = { Glyph(if (web != null) Symbol.Arrow else Symbol.Code, size = 17) },
-            )
         }
     }
 }
@@ -309,22 +307,24 @@ private fun InlineImage(viewer: Viewer, target: FileTarget, session: Session) {
 private fun FileDialog(viewer: Viewer, target: FileTarget, session: Session) {
     val activity = LocalActivity.current as MainActivity
     val close = { viewer.current = null }
-    var result by remember { mutableStateOf<FileResult?>(null) }
-    var attempt by remember { mutableIntStateOf(0) }
-    val owner = LocalLifecycleOwner.current
-    LaunchedEffect(attempt, owner) {
-        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            if (result == null) {
-                val loaded = viewer.client.preview(session, target.file.path, false)
-                result = loaded
-                if (loaded is FileResult.Ready) viewer.refresh(target, loaded)
-            }
-        }
-    }
     Dialog(
         onDismissRequest = close,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
+        // Load from the dialog composition so even a fast local response updates
+        // the observing window when switching directly from the path prompt.
+        var result by remember { mutableStateOf<FileResult?>(null) }
+        var attempt by remember { mutableIntStateOf(0) }
+        val owner = LocalLifecycleOwner.current
+        LaunchedEffect(target, attempt, owner) {
+            owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                if (result == null) {
+                    val loaded = viewer.client.preview(session, target.file.path, false)
+                    result = loaded
+                    if (loaded is FileResult.Ready) viewer.refresh(target, loaded)
+                }
+            }
+        }
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.safeDrawingPadding()) {
                 Row(
@@ -391,9 +391,9 @@ private fun FileDialog(viewer: Viewer, target: FileTarget, session: Session) {
 @Composable
 private fun TextFile(file: Destination.File, item: FileResult.Ready) {
     val text = remember(item) { item.bytes.toString(Charsets.UTF_8) }
-    val markdown =
-        file.name.substringAfterLast('.').lowercase() in setOf("md", "markdown") &&
-            text.length <= 32768
+    val extension = file.name.substringAfterLast('.', "").lowercase()
+    val markdown = extension in setOf("md", "markdown", "mdx")
+    val code = extension in codeExtensions || file.name in setOf("Makefile", "Dockerfile")
     var rendered by remember { mutableStateOf(markdown) }
     Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
         if (item.truncated)
@@ -412,7 +412,9 @@ private fun TextFile(file: Destination.File, item: FileResult.Ready) {
                     .verticalScroll(rememberScrollState())
                     .padding(vertical = 14.dp)
             ) {
-                if (rendered) Markdown(text)
+                if (rendered) {
+                    for (chunk in remember(text) { markdownChunks(text) }) Markdown(chunk)
+                } else if (code) CodePreview(text)
                 else
                     SelectionContainer {
                         Text(
@@ -513,5 +515,55 @@ private fun PdfDocument(bytes: ByteArray) {
                     Text("Next")
                 }
             }
+    }
+}
+
+private val codeExtensions =
+    "kt kts java js jsx mjs cjs ts tsx py go rs c cpp cc h hpp swift rb sh sql json xml yaml yml html css scss toml ini cfg diff patch"
+        .split(" ")
+        .toSet()
+
+// Keep individual Markdown renders bounded even for a truncated 128 KiB response.
+internal fun markdownChunks(text: String): List<String> {
+    val result = mutableListOf<String>()
+    var start = 0
+    while (text.length - start > 65536) {
+        val limit = start + 65536
+        var end = text.lastIndexOf("\n\n", limit - 2) + 2
+        if (end < start + 32768) end = text.lastIndexOf('\n', limit - 1) + 1
+        if (end < start + 32768) end = if (text[limit - 1].isHighSurrogate()) limit - 1 else limit
+        result.add(text.substring(start, end))
+        start = end
+    }
+    result.add(text.substring(start))
+    return result
+}
+
+@Composable
+private fun CodePreview(text: String) {
+    val dark = isSystemInDarkTheme()
+    val color = MaterialTheme.colorScheme.onSurface.toArgb()
+    val styled by
+        produceState<CharSequence>(text, text, dark) {
+            value = withContext(Dispatchers.Default) { highlightedSource(text, dark) }
+        }
+    Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).testTag("file-code")) {
+        AndroidView(
+            factory = { context ->
+                android.widget.TextView(context).apply {
+                    textSize = 14f
+                    typeface = android.graphics.Typeface.MONOSPACE
+                    setLineSpacing(0f, 1.24f)
+                    setTextIsSelectable(true)
+                }
+            },
+            update = { view ->
+                view.setTextColor(color)
+                if (view.tag !== styled) {
+                    view.text = styled
+                    view.tag = styled
+                }
+            },
+        )
     }
 }

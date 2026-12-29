@@ -9,10 +9,6 @@ internal class Draft(val text: String) {
     val clientId by lazy(LazyThreadSafetyMode.NONE) { UUID.randomUUID().toString() }
 }
 
-internal fun MutableMap<String, Draft>.acknowledge(key: String, sent: Draft) {
-    if (this[key] === sent) remove(key)
-}
-
 internal fun Session.matches(current: Session?) =
     current != null && current.key == key && current.mapping == mapping
 

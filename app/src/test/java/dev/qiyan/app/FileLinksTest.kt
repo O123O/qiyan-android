@@ -50,4 +50,47 @@ class FileLinksTest {
         assertTrue(destinations("![x](https://example.org/track.jpg)").single() is Destination.Web)
         assertTrue(destinations("a".repeat(50000)).isEmpty())
     }
+
+    @Test
+    fun inlineRangesPreservePunctuationAndEveryOccurrence() {
+        val body = "See `docs/a.md:32:4`, Notes.txt and [guide](docs/file%20name.md). Notes.txt。"
+        val hits = inlineReferences(body)
+        assertEquals(
+            listOf("docs/a.md:32:4", "Notes.txt", "guide", "Notes.txt"),
+            hits.map { body.substring(it.start, it.end) },
+        )
+        assertEquals(
+            listOf("docs/a.md", "Notes.txt", "docs/file name.md", "Notes.txt"),
+            hits.map { (it.target as Destination.File).path },
+        )
+        assertEquals(listOf(Destination.File("src/Makefile")), destinations("src/Makefile"))
+        assertTrue(inlineReferences("[file.txt](javascript:bad) ../blocked.md").isEmpty())
+    }
+
+    @Test
+    fun imageReferencesKeepTheirLabelsAndStayNearTheText() {
+        val body = "first.png\nBetween\n![x](chart.png)\nAfter"
+        val parts = messagePieces(body)
+        assertEquals(
+            listOf("first.png", "Between\n![x](chart.png)", "After"),
+            parts.map { it.text },
+        )
+        assertEquals(listOf("first.png", "chart.png"), parts.flatMap { it.images }.map { it.path })
+        assertEquals("[x](chart.png)", imageLabels("![x](chart.png)"))
+        val remote = "![](https://example.org/x.png)"
+        assertEquals("[Image](https://example.org/x.png)", imageLabels(remote))
+        assertTrue(messagePieces(remote).single().images.isEmpty())
+        assertTrue(messagePieces("```\nexample.png\n```").single().images.isEmpty())
+        val table = "| a.png |\n|---|\n| b.png |\n\nNext c.png"
+        assertEquals(listOf(2, 1), messagePieces(table).map { it.images.size })
+        assertEquals(listOf(Destination.File("Notes.md")), destinations("Notes.md:4:2"))
+    }
+
+    @Test
+    fun longMarkdownPreviewPreservesAllText() {
+        val text = "a".repeat(65535) + "😀" + "another paragraph\n\n".repeat(3500)
+        val parts = markdownChunks(text)
+        assertTrue(parts.all { it.length <= 65536 && !it.last().isHighSurrogate() })
+        assertEquals(text, parts.joinToString(""))
+    }
 }

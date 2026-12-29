@@ -106,10 +106,24 @@ class FlowTest {
             .onFirst()
             .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
         ui.waitUntil(4000) { clipboard.primaryClip?.getItemAt(0)?.text?.toString() == raw }
+        val before =
+            ui.onAllNodesWithContentDescription("Show message source")
+                .onFirst()
+                .fetchSemanticsNode()
+                .boundsInRoot
+                .top
         ui.onAllNodesWithContentDescription("Show message source")
             .onFirst()
             .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
         ui.onNodeWithTag("message-source").assertTextEquals(raw)
+        assertEquals(
+            before,
+            ui.onNodeWithContentDescription("Show rendered message")
+                .fetchSemanticsNode()
+                .boundsInRoot
+                .top,
+            3f,
+        )
         val window = ui.activity.window
         ui.runOnIdle {
             val v = window.decorView.findViewWithTag<android.widget.TextView>("message-source")
@@ -122,8 +136,160 @@ class FlowTest {
         ui.onNodeWithContentDescription("Show rendered message")
             .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
         ui.onNodeWithTag("table-scroll").assertExists()
+        assertEquals(
+            before,
+            ui.onAllNodesWithContentDescription("Show message source")
+                .onFirst()
+                .fetchSemanticsNode()
+                .boundsInRoot
+                .top,
+            3f,
+        )
         ui.runOnIdle { client.disconnect() }
         awaitText("Link to QiYan")
+    }
+
+    private fun tapLink(label: String) {
+        ui.waitForIdle()
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val root = ui.activity.window.decorView
+        var point: FloatArray? = null
+        fun locate(view: android.view.View) {
+            if (view is android.view.ViewGroup) {
+                for (i in 0 until view.childCount) locate(view.getChildAt(i))
+            }
+            if (view !is MessageText || !view.isShown) return
+            val text = view.text as? android.text.Spanned ?: return
+            if (!text.startsWith("All done.")) return
+            for (link in
+                text.getSpans(0, text.length, android.text.style.ClickableSpan::class.java)) {
+                val start = text.getSpanStart(link)
+                val end = text.getSpanEnd(link)
+                if (text.subSequence(start, end).toString() != label) continue
+                val xy = IntArray(2)
+                view.getLocationOnScreen(xy)
+                val layout = view.layout
+                val mid = (start + end) / 2
+                val line = layout.getLineForOffset(mid)
+                val x = xy[0] + view.totalPaddingLeft + layout.getPrimaryHorizontal(mid)
+                val y =
+                    xy[1] +
+                        view.totalPaddingTop +
+                        (layout.getLineTop(line) + layout.getLineBottom(line)) / 2f
+                point = floatArrayOf(x, y)
+            }
+        }
+        // The keyboard and incoming reply can still move the target after Compose is idle.
+        var since = 0L
+        ui.waitUntil(7000) {
+            val previous = point
+            point = null
+            ui.runOnIdle { if (root.hasWindowFocus()) locate(root) }
+            val now = android.os.SystemClock.uptimeMillis()
+            if (!previous.contentEquals(point)) since = now
+            point != null && now - since >= 320
+        }
+        val (x, y) = requireNotNull(point)
+        val down = android.os.SystemClock.uptimeMillis()
+        for (action in
+            listOf(android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_UP)) {
+            val event =
+                android.view.MotionEvent.obtain(
+                    down,
+                    android.os.SystemClock.uptimeMillis(),
+                    action,
+                    x,
+                    y,
+                    0,
+                )
+            event.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+            inst.sendPointerSync(event)
+            event.recycle()
+        }
+    }
+
+    @Test
+    fun pasteImage() {
+        org.junit.Assume.assumeTrue(android.os.Build.VERSION.SDK_INT >= 29)
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val context = inst.targetContext
+        if (android.os.Build.VERSION.SDK_INT >= 37)
+            inst.uiAutomation.grantRuntimePermission(context.packageName, LOCAL)
+        pair("control")
+        ui.onNodeWithText("mobile").performClick()
+        awaitText("Trace")
+        val resolver = context.contentResolver
+        val uri =
+            requireNotNull(
+                resolver.insert(
+                    android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    android.content.ContentValues().apply {
+                        put(
+                            android.provider.MediaStore.Images.Media.DISPLAY_NAME,
+                            "qiyan-paste-fixture.png",
+                        )
+                        put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    },
+                )
+            )
+        try {
+            requireNotNull(resolver.openOutputStream(uri)).use {
+                android.graphics.Bitmap.createBitmap(
+                        96,
+                        48,
+                        android.graphics.Bitmap.Config.ARGB_8888,
+                    )
+                    .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+            }
+            val clip = context.getSystemService(android.content.ClipboardManager::class.java)
+            val field = ui.onNodeWithTag("composer")
+            field.performClick()
+            field.performTextInput("Describe this")
+            fun paste() {
+                ui.runOnIdle {
+                    clip.setPrimaryClip(android.content.ClipData.newUri(resolver, "image", uri))
+                }
+                field.performSemanticsAction(
+                    androidx.compose.ui.semantics.SemanticsActions.PasteText
+                )
+                ui.waitUntil(5000) {
+                    ui.onAllNodesWithContentDescription("Pasted image 1")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+            }
+            paste()
+            field.assertTextEquals("Describe this")
+            val client = context.hosts.current!!
+            val revision = ui.runOnIdle { client.editor!!.revision }
+            field.performTextReplacement("different")
+            field.performTextReplacement("Describe this")
+            ui.runOnIdle {
+                val editor = client.editor!!
+                editor.acknowledge(revision, emptyList())
+                assertEquals("Describe this", editor.text)
+                assertNull(editor.images.single().uploaded)
+            }
+            tap("Remove image 1")
+            ui.onNodeWithContentDescription("Pasted image 1").assertDoesNotExist()
+            paste()
+            resolver.delete(uri, null, null)
+            tap("Send")
+            ui.waitUntil(12000) {
+                client.rows.any {
+                    it.body.startsWith("All done. Describe this") &&
+                        it.body.endsWith("-pasted-image.png")
+                }
+            }
+            ui.onNodeWithContentDescription("Pasted image 1").assertDoesNotExist()
+            ui.runOnIdle {
+                assertTrue(client.draft.isEmpty())
+                client.disconnect()
+            }
+            awaitText("Link to QiYan")
+        } finally {
+            runCatching { resolver.delete(uri, null, null) }
+        }
     }
 
     @Test
@@ -141,7 +307,12 @@ class FlowTest {
             ui.onNodeWithText("Preview")
                 .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
         }
-        open("Notes.md")
+        ui.onNodeWithTag("composer").performTextInput("Read Notes.md or [the guide](Notes.md)")
+        tap("Send")
+        tapLink("Notes.md")
+        awaitText("Show source")
+        tap("Close preview")
+        tapLink("the guide")
         awaitText("Show source")
         ui.onNodeWithText("Show source").performClick()
         awaitText("# Release notes\nA project preview.")
@@ -159,7 +330,8 @@ class FlowTest {
             }
         }
         tap("Close preview")
-        val msg = "![Brand](logo.png) [Docs](https://example.org/help)"
+        val msg =
+            "[Docs](https://example.org/help) and https://example.org/bare\n![Brand](logo.png)"
         ui.onNodeWithTag("composer").performTextInput(msg)
         tap("Send")
         ui.waitUntil(15000) {
@@ -172,13 +344,46 @@ class FlowTest {
         awaitText("Save a copy")
         ui.onNodeWithContentDescription("logo.png").assertIsDisplayed()
         tap("Close preview")
-        ui.onAllNodesWithText("example.org")
-            .onFirst()
-            .performScrollTo()
-            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        tapLink("Brand")
+        awaitText("Save a copy")
+        ui.onNodeWithContentDescription("logo.png").assertIsDisplayed()
+        tap("Close preview")
+        tapLink("Docs")
         awaitText("Open in browser?")
         awaitText("https://example.org/help")
         ui.onNodeWithText("Cancel").performClick()
+        tapLink("https://example.org/bare")
+        awaitText("Open in browser?")
+        awaitText("https://example.org/bare")
+        ui.onNodeWithText("Cancel").performClick()
+        val client = context.hosts.current!!
+        fun previewUpload(name: String, content: String) {
+            val file = java.io.File(context.cacheDir, name).apply { writeText(content) }
+            try {
+                ui.runOnIdle {
+                    client.upload(client.selected!!, android.net.Uri.fromFile(file), name)
+                }
+                ui.waitUntil(10000) { client.draft.endsWith(name) }
+                val path = ui.runOnIdle { client.draft }
+                tap("Send")
+                ui.waitUntil(12000) { client.rows.any { it.body == "All done. $path" } }
+                tapLink(path)
+            } finally {
+                file.delete()
+            }
+        }
+        val code = "val total = 42"
+        previewUpload("sample.kt", code)
+        ui.waitUntil(10000) { ui.onAllNodesWithTag("file-code").fetchSemanticsNodes().isNotEmpty() }
+        val styled = highlightedSource(code, false)
+        assertEquals(
+            2,
+            styled.getSpans(0, code.length, android.text.style.ForegroundColorSpan::class.java).size,
+        )
+        tap("Close preview")
+        previewUpload("notes.txt", "A plain text preview")
+        awaitText("A plain text preview")
+        tap("Close preview")
         open("missing.txt")
         awaitText("Retry")
         tap("Close preview")

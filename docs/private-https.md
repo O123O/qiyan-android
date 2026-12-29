@@ -1,5 +1,7 @@
 # Private HTTPS pairing
 
+For QiYan 1.13.0 or later, use the [built-in phone-only HTTPS listener](https://github.com/O123O/qiyan-bot/blob/main/docs/android.md#phone-only-https). The separate helper described here is available for older servers. Run only one listener on the chosen address and port.
+
 The QiYan server keeps its normal loopback listener. Choose one connection method per server.
 
 - With a certificate Android already trusts, use your existing HTTPS reverse proxy and the Web UI pairing flow. The proxy must pass WebSocket upgrades and the Authorization header.
