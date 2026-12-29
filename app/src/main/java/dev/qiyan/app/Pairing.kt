@@ -160,6 +160,7 @@ fun Setup(client: Client) {
                 lineHeight = 21.sp,
                 color = colors.onSurfaceVariant,
             )
+            AppVersion(Modifier.padding(top = 16.dp))
         }
     }
 }

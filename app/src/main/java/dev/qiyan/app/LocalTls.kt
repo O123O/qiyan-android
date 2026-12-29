@@ -7,11 +7,26 @@ import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Base64
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+
+// A server can close the socket before sending a certificate (e.g. an IP allowlist).
+// Do not advise re-pairing unless the failure actually concerns the peer identity.
+internal fun privateTlsError(failure: Throwable): String? {
+    val causes = generateSequence(failure) { it.cause }.take(12).toList()
+    return when {
+        causes.any { it is CertificateException || it is SSLPeerUnverifiedException } ->
+            "Could not verify this server. Check its hostname and certificate before pairing again."
+        causes.any { it is SSLException } ->
+            "Secure connection failed. Check the VPN and the server’s allowed client addresses."
+        else -> null
+    }
+}
 
 // The invitation carries a single public leaf, never a CA or a private key.
 internal fun localCertificate(encoded: String): X509Certificate {

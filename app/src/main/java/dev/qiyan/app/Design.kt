@@ -274,6 +274,16 @@ fun Avatar(s: Session, size: Int = 42) {
 }
 
 @Composable
+internal fun AppVersion(modifier: Modifier = Modifier) {
+    Text(
+        "QiYan for Android · ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+        modifier = modifier,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
 fun StatusPill(status: String) {
     val base =
         when (status) {

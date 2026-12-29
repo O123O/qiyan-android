@@ -15,6 +15,35 @@ class ConversationActionsTest {
             .copy(turn = "first")
 
     @Test
+    fun workingWorkersLeadBeforeTheirFirstMessageAndStayInOrder() {
+        val assistant = worker.copy(key = "qiyan", status = "working")
+        val idle = worker.copy(key = "worker:a", status = "idle", activityAt = 100)
+        val first = worker.copy(key = "worker:b", status = "working", activityAt = 0)
+        val waiting = worker.copy(key = "worker:c", status = "waiting", activityAt = 90)
+        val second = worker.copy(key = "worker:d", status = "working", activityAt = 50)
+        val sessions = listOf(assistant, idle, first, waiting, second)
+        val expected = listOf(first, second, idle, waiting)
+        assertEquals(expected, sessions.projectWorkers())
+
+        val incoming = sessions.mapIndexed { index, session ->
+            session.copy(activityAt = 200L + index)
+        }
+        assertEquals(expected.map { it.key }, incoming.projectWorkers().map { it.key })
+        assertEquals(204L, incoming.projectWorkers()[1].activityAt)
+    }
+
+    @Test
+    fun workersMoveWhenTheirStatusChanges() {
+        val a = worker.copy(key = "worker:a", status = "idle")
+        val b = worker.copy(key = "worker:b", status = "working")
+        val c = worker.copy(key = "worker:c", status = "idle")
+        assertEquals(listOf(b, a, c), listOf(a, b, c).projectWorkers())
+        val finished = b.copy(status = "idle")
+        val started = c.copy(status = "working")
+        assertEquals(listOf(started, a, finished), listOf(a, finished, started).projectWorkers())
+    }
+
+    @Test
     fun writesUseTheDisplayedMapping() {
         val message = worker.messageBody(Draft("  send this  "))
         assertEquals(worker.mapping, message.getString("mappingId"))

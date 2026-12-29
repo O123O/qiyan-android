@@ -579,6 +579,10 @@ class FlowTest {
                 context.packageName,
                 "android.permission.ACCESS_LOCAL_NETWORK",
             )
+        val installed = context.packageManager.getPackageInfo(context.packageName, 0)
+        @Suppress("DEPRECATION")
+        val version = "QiYan for Android · ${installed.versionName} (build ${installed.versionCode})"
+        ui.onNodeWithText(version).assertIsDisplayed()
         val read = pair("read")
         ui.onNodeWithText("mobile").performClick()
         awaitText("Read-only device")
@@ -599,6 +603,7 @@ class FlowTest {
         ui.runOnIdle { active.connect() }
         awaitText("Online")
         tap("Connection settings")
+        ui.onNodeWithText(version).assertIsDisplayed()
         assertTrue(active.supportsPresence)
         ui.onNodeWithText("Automatic").performClick()
         ui.onNodeWithText("Phone session only").performClick()

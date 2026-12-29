@@ -104,6 +104,7 @@ class Client(private val app: QiYanApp, val route: String) {
         private set
 
     var error by mutableStateOf<String?>(null)
+    var connectionError by mutableStateOf<String?>(null)
     var trace by mutableStateOf<String?>(null)
     private var traceRequest = 0L
     private var pageRequest = 0L
@@ -200,6 +201,7 @@ class Client(private val app: QiYanApp, val route: String) {
     private fun authenticated(identity: Identity, grant: Grant) {
         vault.save(identity, grant, http.localPeerHint)
         lookupFailed = false
+        connectionError = null
         if (route !in app.routes && app.visible(this)) pendingInteraction = true
         app.linked(this)
         readOnly = grant.readOnly
@@ -233,6 +235,7 @@ class Client(private val app: QiYanApp, val route: String) {
         pushAgain = false
         vault.clear()
         lookupFailed = false
+        connectionError = null
         fingerprint = ""
         server = ""
         readOnly = true
@@ -305,13 +308,7 @@ class Client(private val app: QiYanApp, val route: String) {
                 // reconnect cycle must resolve it afresh after an unsuccessful login.
                 vault.forgetPeer()
                 lookupFailed = e is java.net.UnknownHostException
-                if (
-                    identity.certificate != null &&
-                        (e is javax.net.ssl.SSLException ||
-                            e is java.security.cert.CertificateException)
-                )
-                    error =
-                        "Could not verify this server. Check its hostname and certificate before pairing again."
+                connectionError = if (identity.certificate != null) privateTlsError(e) else null
                 retry()
             }
         }

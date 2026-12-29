@@ -274,7 +274,7 @@ class MainActivity : ComponentActivity() {
                                     else {
                                         if (client.hosts.naming === client)
                                             NameServer(client, true) { client.hosts.naming = null }
-                                        client.error?.let { message ->
+                                        (client.error ?: client.connectionError)?.let { message ->
                                             Row(
                                                 Modifier.fillMaxWidth()
                                                     .background(colors.errorContainer)
@@ -286,7 +286,12 @@ class MainActivity : ComponentActivity() {
                                                     Modifier.weight(1f),
                                                     color = colors.onErrorContainer,
                                                 )
-                                                TextButton(onClick = { client.error = null }) {
+                                                TextButton(
+                                                    onClick = {
+                                                        if (client.error != null) client.error = null
+                                                        else client.connectionError = null
+                                                    }
+                                                ) {
                                                     Text("Dismiss")
                                                 }
                                             }
@@ -455,7 +460,7 @@ private fun Conversations(client: Client) {
                             }
                         }
                     }
-                val workers = matches.filter { it.worker }.sortedByDescending { it.activityAt }
+                val workers = matches.projectWorkers()
                 item(key = "heading") {
                     Row(
                         Modifier.fillMaxWidth().padding(start = 2.dp, top = 16.dp, bottom = 2.dp),

@@ -129,6 +129,7 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 22.dp)
         ) {
+            AppVersion(Modifier.padding(bottom = 12.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Logo(40)
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {

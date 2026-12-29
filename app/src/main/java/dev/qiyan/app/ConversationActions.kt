@@ -9,6 +9,12 @@ internal class Draft(val text: String) {
     val clientId by lazy(LazyThreadSafetyMode.NONE) { UUID.randomUUID().toString() }
 }
 
+// Keep the server's nickname order within each group as activity timestamps change.
+internal fun List<Session>.projectWorkers(): List<Session> {
+    val (working, others) = filter { it.worker }.partition { it.status == "working" }
+    return working + others
+}
+
 internal fun Session.matches(current: Session?) =
     current != null && current.key == key && current.mapping == mapping
 

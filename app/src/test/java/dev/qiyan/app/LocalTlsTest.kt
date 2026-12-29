@@ -52,6 +52,18 @@ class LocalTlsTest {
         Base64.getUrlEncoder().withoutPadding().encodeToString(keys.getCertificate("test").encoded)
 
     @Test
+    fun earlyTlsResetIsNotACertificateFailure() {
+        val reset = SSLHandshakeException("handshake aborted")
+        reset.initCause(java.net.SocketException("Connection reset"))
+        assertTrue(requireNotNull(privateTlsError(reset)).contains("allowed client addresses"))
+        val mismatch = SSLHandshakeException("untrusted")
+        mismatch.initCause(java.security.cert.CertificateException("changed"))
+        assertTrue(requireNotNull(privateTlsError(mismatch)).contains("certificate"))
+        assertEquals(privateTlsError(mismatch), privateTlsError(SSLPeerUnverifiedException("host")))
+        assertNull(privateTlsError(java.net.UnknownHostException()))
+    }
+
+    @Test
     fun localTrustIsExplicitAndScoped() {
         val keys = store()
         val der = cert(keys)
