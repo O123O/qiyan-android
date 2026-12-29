@@ -17,6 +17,7 @@
             android:directBootAware="false" tools:replace="android:directBootAware" />
         <service android:name="com.google.firebase.components.ComponentDiscoveryService"
             android:directBootAware="false" tools:replace="android:directBootAware" />
+        <service android:name=".PdfService" android:isolatedProcess="true" android:process=":pdf" android:exported="false" />
         <service android:name=".PushService" android:exported="false">
             <intent-filter><action android:name="com.google.firebase.MESSAGING_EVENT"/></intent-filter>
         </service>

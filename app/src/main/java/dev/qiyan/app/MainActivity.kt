@@ -66,6 +66,32 @@ class MainActivity : ComponentActivity() {
         get() = screen.client
 
     // The app lock removes Chat and Setup while an external activity is open.
+    private val saveDocument =
+        registerForActivityResult(
+            androidx.activity.result.contract.ActivityResultContracts.CreateDocument(
+                "application/octet-stream"
+            )
+        ) {
+            screen.saveResult(it)
+        }
+
+    internal fun saveCopy(target: FileTarget, bytes: ByteArray) {
+        val active = client
+        if (active.readOnly || screen.saving != null || target.session(active) == null) return
+        screen.saving = PendingSave(active.route, target, bytes)
+        try {
+            saveDocument.launch(target.file.name)
+        } catch (_: RuntimeException) {
+            screen.saving = null
+            android.widget.Toast.makeText(
+                    this,
+                    "No file picker available",
+                    android.widget.Toast.LENGTH_SHORT,
+                )
+                .show()
+        }
+    }
+
     private val document = registerForActivityResult(OpenDocument()) { screen.documentResult(it) }
     private val scan = registerForActivityResult(ScanContract()) { screen.scanResult(it.contents) }
     private val localPermission =
@@ -216,7 +242,11 @@ class MainActivity : ComponentActivity() {
                         secondaryContainer = Color(0xffe4effb),
                         outlineVariant = Color(0xffe1e6e9),
                     )
-            val renderer = remember { Markwon.create(this) }
+            val renderer = remember {
+                Markwon.builder(this)
+                    .usePlugin(io.noties.markwon.SoftBreakAddsNewLinePlugin.create())
+                    .build()
+            }
             CompositionLocalProvider(LocalMarkdown provides renderer) {
                 MaterialTheme(colorScheme = palette) {
                     Surface(Modifier.fillMaxSize()) {
@@ -596,6 +626,8 @@ private fun GoalDialog(client: Client, s: Session, close: () -> Unit) {
 @Composable
 private fun Chat(client: Client, s: Session) {
     BackHandler { client.select(null) }
+    val viewer = remember(client, s.key, s.mapping, client.readOnly) { Viewer(client) }
+    FileActions(viewer, s)
     var goal by remember { mutableStateOf(false) }
     var stop by remember(s.turn) { mutableStateOf(false) }
     if (goal) GoalDialog(client, s) { goal = false }
@@ -678,6 +710,10 @@ private fun Chat(client: Client, s: Session) {
                 IconButton(onClick = client::refresh) {
                     Icon(Icons.Default.Refresh, "Refresh conversation")
                 }
+            if (!client.readOnly)
+                IconButton(enabled = client.online, onClick = { viewer.entering = true }) {
+                    Glyph(Symbol.Eye, "Preview file")
+                }
             if (s.worker && !client.readOnly)
                 IconButton(enabled = client.online, onClick = { goal = true }) {
                     Glyph(
@@ -728,7 +764,7 @@ private fun Chat(client: Client, s: Session) {
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
                 items(client.rows.asReversed(), key = { it.id }, contentType = { it.role }) { row ->
-                    Bubble(row, s, client)
+                    Bubble(row, s, client, viewer)
                 }
                 if (client.history)
                     item("older") {
@@ -786,14 +822,31 @@ private fun Chat(client: Client, s: Session) {
 private val markup = setOf('*', '_', '#', '>', '~', '`', '[', '\n', '\\')
 
 @Composable
-private fun Markdown(body: String) {
-    if (!remember(body) { body.any { it in markup } }) {
-        Text(body, fontSize = 16.sp, lineHeight = 24.sp)
+internal fun Paragraph(body: String, open: ((Destination) -> Unit)?, code: Boolean = false) {
+    val dark = isSystemInDarkTheme()
+    val tokens = remember(body, code) { if (code) emptyList() else inlineFormulas(body) }
+    if (
+        tokens.isNotEmpty() &&
+            remember(body) {
+                var start = 0
+                tokens.all { formula ->
+                    val plain = body.substring(start, formula.range.first).none { it in markup }
+                    start = formula.range.last + 1
+                    plain
+                } && body.substring(start).none { it in markup }
+            }
+    ) {
+        InlineMath(body, tokens, dark)
+        return
+    }
+    val layout = inlineLayout(body, tokens, dark)
+    if (layout == null && !remember(body) { body.any { it in markup } }) {
+        SelectionContainer { Text(body, fontSize = 16.sp, lineHeight = 24.sp) }
         return
     }
     val color = colors.onSurface.toArgb()
     val renderer = LocalMarkdown.current
-    val dark = isSystemInDarkTheme()
+    val openLatest by rememberUpdatedState(open)
     AndroidView(
         factory = {
             TextView(it).apply {
@@ -802,19 +855,47 @@ private fun Markdown(body: String) {
                 setTextIsSelectable(true)
             }
         },
-        modifier = Modifier.fillMaxWidth().semantics { text = AnnotatedString(body) },
+        modifier =
+            Modifier.fillMaxWidth()
+                .then(
+                    if (layout?.entries?.isNotEmpty() == true) Modifier.testTag("inline-formula")
+                    else Modifier
+                )
+                .semantics { text = AnnotatedString(body) },
         onReset = { it.tag = null },
         update = { view ->
             view.setTextColor(color)
-            if (view.tag != body) {
+            if (view.tag != (layout ?: body)) {
                 // Do not dispatch arbitrary schemes or open files from agent output.
-                val styled = android.text.SpannableString(renderer.toMarkdown(body))
+                val formatted =
+                    android.text.SpannableStringBuilder(
+                        renderer.toMarkdown(layout?.prepare() ?: body)
+                    )
+                layout?.restore(formatted)
+                val styled = android.text.SpannableString(formatted)
                 styled
                     .getSpans(0, styled.length, android.text.style.ClickableSpan::class.java)
-                    .forEach { styled.removeSpan(it) }
+                    .forEach { span ->
+                        val start = styled.getSpanStart(span)
+                        val end = styled.getSpanEnd(span)
+                        styled.removeSpan(span)
+                        val dest =
+                            (span as? android.text.style.URLSpan)?.url?.let { destination(it) }
+                        if (dest != null && open != null && start < end)
+                            styled.setSpan(
+                                object : android.text.style.ClickableSpan() {
+                                    override fun onClick(widget: android.view.View) {
+                                        openLatest?.invoke(dest)
+                                    }
+                                },
+                                start,
+                                end,
+                                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                    }
                 highlight(styled, dark)
                 view.text = styled
-                view.tag = body
+                view.tag = layout ?: body
             }
         },
     )
@@ -866,6 +947,7 @@ private fun Composer(client: Client, s: Session, onSend: () -> Unit) {
                 onClick = onSend,
                 colors =
                     IconButtonDefaults.filledIconButtonColors(
+                        contentColor = colors.onPrimary,
                         disabledContainerColor = colors.secondaryContainer,
                         disabledContentColor = muted,
                     ),
@@ -879,7 +961,12 @@ private fun Composer(client: Client, s: Session, onSend: () -> Unit) {
 }
 
 @Composable
-private fun Bubble(row: Row, s: Session, client: Client) {
+private fun Bubble(row: Row, s: Session, client: Client, viewer: Viewer) {
+    val source =
+        if (!s.worker && row.author.isNotBlank())
+            client.sessions.find { it.key == "worker:" + row.author } ?: s
+        else s
+    var showSource by remember(row.id) { mutableStateOf(false) }
     val mine = row.role == "you"
     val agent = row.role == "agent"
     val time = remember(row.at) { row.at.shortTime() }
@@ -922,33 +1009,26 @@ private fun Bubble(row: Row, s: Session, client: Client) {
                         )
                     }
                 }
-                val clipboard = LocalClipboard.current
-                val scope = rememberCoroutineScope()
-                var copied by remember { mutableStateOf(false) }
-                if (row.state == "complete")
-                    Box(
-                        Modifier.clip(CircleShape)
-                            .clickable {
-                                scope.launch {
-                                    clipboard.setClipEntry(
-                                        ClipEntry(ClipData.newPlainText("QiYan", row.body))
-                                    )
-                                    copied = true
-                                    kotlinx.coroutines.delay(1600)
-                                    copied = false
-                                }
-                            }
-                            .padding(8.dp)
+                if (row.state != "streaming") {
+                    IconButton(
+                        onClick = { showSource = !showSource },
+                        modifier = Modifier.size(40.dp),
                     ) {
-                        if (copied)
-                            Icon(Icons.Default.Check, "Copied", Modifier.size(17.dp), tint = muted)
-                        else Glyph(Symbol.Copy, "Copy message", muted, 17)
+                        Glyph(
+                            if (showSource) Symbol.Eye else Symbol.Code,
+                            if (showSource) "Show rendered message" else "Show message source",
+                            muted,
+                            18,
+                        )
                     }
+                }
+                CopyMessage(row.body)
             }
             Spacer(Modifier.height(5.dp))
-            if (row.state == "streaming")
+            if (showSource) SourceText(row.body)
+            else if (row.state == "streaming")
                 SelectionContainer { Text(row.body, fontSize = 16.sp, lineHeight = 24.sp) }
-            else Markdown(row.body)
+            else Markdown(row.body) { viewer.open(source, it) }
             if (row.status in setOf("failed", "interrupted"))
                 Text(row.status, color = colors.error, fontSize = 13.sp)
         } else if (mine) {
@@ -967,12 +1047,64 @@ private fun Bubble(row: Row, s: Session, client: Client) {
                     )
                 }
             }
-            Text(
-                if (row.state == "pending") "Queued" else time,
-                Modifier.padding(top = 3.dp, end = 2.dp),
-                color = muted,
-                fontSize = 12.sp,
-            )
-        } else SelectionContainer { Text(row.body, color = muted, fontSize = 14.sp) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CopyMessage(row.body)
+                Text(
+                    if (row.state == "pending") "Queued" else time,
+                    Modifier.padding(top = 3.dp, end = 2.dp),
+                    color = muted,
+                    fontSize = 12.sp,
+                )
+            }
+        } else {
+            SelectionContainer { Text(row.body, color = muted, fontSize = 14.sp) }
+            CopyMessage(row.body)
+        }
+        if (!showSource && row.state == "complete") References(viewer, source, row.body)
     }
+}
+
+@Composable
+private fun CopyMessage(body: String) {
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var copied by remember { mutableStateOf(false) }
+    IconButton(
+        onClick = {
+            scope.launch {
+                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("QiYan", body)))
+                copied = true
+                kotlinx.coroutines.delay(1600)
+                copied = false
+            }
+        },
+        modifier = Modifier.size(40.dp),
+    ) {
+        if (copied) Icon(Icons.Default.Check, "Copied", Modifier.size(17.dp), tint = muted)
+        else Glyph(Symbol.Copy, "Copy message", muted, 17)
+    }
+}
+
+@Composable
+internal fun SourceText(body: String) {
+    val color = colors.onSurface.toArgb()
+    AndroidView(
+        modifier =
+            Modifier.fillMaxWidth().testTag("message-source").semantics {
+                text = AnnotatedString(body)
+            },
+        factory = { context ->
+            TextView(context).apply {
+                tag = "message-source"
+                typeface = android.graphics.Typeface.MONOSPACE
+                textSize = 14f
+                setLineSpacing(0f, 1.2f)
+                setTextIsSelectable(true)
+            }
+        },
+        update = { view ->
+            view.setTextColor(color)
+            if (!android.text.TextUtils.equals(view.text, body)) view.text = body
+        },
+    )
 }

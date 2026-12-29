@@ -7,7 +7,11 @@ import android.net.Uri
 import androidx.compose.runtime.*
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal val Context.hosts
     get() = applicationContext as QiYanApp
@@ -101,6 +105,7 @@ class QiYanApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        if (android.os.Build.VERSION.SDK_INT >= 28 && android.os.Process.isIsolated()) return
         val old = getSharedPreferences("alerts", MODE_PRIVATE)
         if (!index.contains("routes")) {
             val saved = if (Credentials(this, primary).identity() != null) primary else ""
@@ -267,6 +272,8 @@ internal data class PendingDocument(
     }
 }
 
+internal class PendingSave(val route: String, val target: FileTarget, val bytes: ByteArray)
+
 class Screen(app: Application) : AndroidViewModel(app) {
     private val owner = app as QiYanApp
 
@@ -278,6 +285,39 @@ class Screen(app: Application) : AndroidViewModel(app) {
         get() = requireNotNull(owner.current)
 
     // Keep result owners and confirmations across rotation, never in saved state or preferences.
+    internal var saving: PendingSave? = null
+
+    internal fun saveResult(uri: Uri?) {
+        val choice = saving ?: return
+        saving = null
+        if (
+            uri?.scheme != "content" ||
+                client.readOnly ||
+                client.route != choice.route ||
+                choice.target.session(client) == null
+        )
+            return
+        viewModelScope.launch {
+            val success =
+                withContext(Dispatchers.IO) {
+                    try {
+                        requireNotNull(owner.contentResolver.openOutputStream(uri, "wt")).use {
+                            it.write(choice.bytes)
+                        }
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            android.widget.Toast.makeText(
+                    owner,
+                    if (success) "Copy saved" else "Unable to save this file",
+                    android.widget.Toast.LENGTH_SHORT,
+                )
+                .show()
+        }
+    }
+
     internal var document by mutableStateOf<PendingDocument?>(null)
     internal var scanning: String? = null
     internal var pendingInvite by mutableStateOf<Pair<String, Invitation>?>(null)

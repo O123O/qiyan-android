@@ -1,0 +1,447 @@
+package dev.qiyan.app
+
+import android.content.Intent
+import android.graphics.Bitmap
+import android.os.Build
+import android.util.LruCache
+import android.widget.Toast
+import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+
+internal data class FileTarget(val key: String, val mapping: String, val file: Destination.File) {
+    fun session(client: Client) = client.sessions.find { it.key == key && it.mapping == mapping }
+}
+
+internal class Viewer(val client: Client) {
+    var current by mutableStateOf<FileTarget?>(null)
+    var web by mutableStateOf<Destination.Web?>(null)
+    var entering by mutableStateOf(false)
+    val slots = Semaphore(2)
+    val images =
+        object : LruCache<FileTarget, Bitmap>(8 * 1024 * 1024) {
+            override fun sizeOf(key: FileTarget, value: Bitmap) = value.allocationByteCount
+        }
+
+    fun open(session: Session, destination: Destination) {
+        when (destination) {
+            is Destination.Web -> web = destination
+            is Destination.File ->
+                if (!client.readOnly)
+                    current = FileTarget(session.key, session.mapping, destination)
+        }
+    }
+}
+
+@Composable
+internal fun FileActions(viewer: Viewer, session: Session) {
+    val context = LocalContext.current
+    viewer.web?.let { link ->
+        AlertDialog(
+            onDismissRequest = { viewer.web = null },
+            title = { Text("Open in browser?") },
+            text = {
+                Column {
+                    Text(link.host, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(8.dp))
+                    SelectionContainer {
+                        Text(link.url, Modifier.verticalScroll(rememberScrollState()))
+                    }
+                }
+            },
+            dismissButton = { TextButton(onClick = { viewer.web = null }) { Text("Cancel") } },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewer.web = null
+                        val intent =
+                            Intent(Intent.ACTION_VIEW, link.url.toUri())
+                                .addCategory(Intent.CATEGORY_BROWSABLE)
+                        try {
+                            context.startActivity(intent)
+                        } catch (_: RuntimeException) {
+                            Toast.makeText(context, "No browser available", Toast.LENGTH_SHORT)
+                                .show()
+                        }
+                    }
+                ) {
+                    Text("Open browser")
+                }
+            },
+        )
+    }
+    if (viewer.client.readOnly) return
+    if (viewer.entering) {
+        var path by remember { mutableStateOf("") }
+        val file = destination(path.trim()) as? Destination.File
+        AlertDialog(
+            onDismissRequest = { viewer.entering = false },
+            title = { Text("Preview a file") },
+            text = {
+                Column {
+                    Text(
+                        if (session.worker) "Enter a path in this project or a recent upload."
+                        else "Enter the path of a recent upload."
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    OutlinedTextField(
+                        path,
+                        { path = it },
+                        singleLine = true,
+                        modifier = Modifier.testTag("file-path"),
+                        label = { Text("File path") },
+                        placeholder = {
+                            Text(if (session.worker) "docs/report.pdf" else "Upload path")
+                        },
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewer.entering = false }) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(
+                    enabled = file != null,
+                    onClick = {
+                        if (file != null) {
+                            viewer.entering = false
+                            viewer.open(session, file)
+                        }
+                    },
+                ) {
+                    Text("Preview")
+                }
+            },
+        )
+    }
+    viewer.current?.let { target ->
+        val active = target.session(viewer.client)
+        if (active == null) LaunchedEffect(target) { viewer.current = null }
+        else key(target) { FileDialog(viewer, target, active) }
+    }
+}
+
+@Composable
+internal fun References(viewer: Viewer, session: Session, body: String) {
+    val refs = remember(body) { destinations(body) }
+    if (refs.isEmpty()) return
+    var inline = 0
+    for (ref in refs) {
+        if (ref is Destination.File && viewer.client.readOnly) continue
+        if (ref is Destination.File && ref.isImage && inline++ < 4) {
+            val target = FileTarget(session.key, session.mapping, ref)
+            key(target) { InlineImage(viewer, target, session) }
+        } else {
+            val web = ref as? Destination.Web
+            val label = web?.host ?: (ref as Destination.File).path
+            AssistChip(
+                onClick = { viewer.open(session, ref) },
+                label = {
+                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                },
+                leadingIcon = { Glyph(if (web != null) Symbol.Arrow else Symbol.Code, size = 17) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun InlineImage(viewer: Viewer, target: FileTarget, session: Session) {
+    val owner = LocalLifecycleOwner.current
+    var image by remember { mutableStateOf(viewer.images.get(target)) }
+    var failed by remember { mutableStateOf(false) }
+    val online = viewer.client.online
+    LaunchedEffect(owner, online) {
+        if (!online || image != null || failed) return@LaunchedEffect
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            // Fast scrolling should not start a request for every prefetched row.
+            delay(220)
+            viewer.slots.withPermit {
+                if (image != null || failed) return@withPermit
+                val bitmap =
+                    viewer.images.get(target)
+                        ?: (viewer.client.preview(session, target.file.path, true)
+                                as? FileResult.Ready)
+                            ?.bitmap
+                if (bitmap != null) {
+                    viewer.images.put(target, bitmap)
+                    image = bitmap
+                } else failed = true
+            }
+        }
+    }
+    Surface(
+        onClick = { viewer.current = target },
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.padding(top = 8.dp).widthIn(max = 420.dp).fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+    ) {
+        Column {
+            val bmp = image
+            if (bmp != null)
+                Image(
+                    bmp.asImageBitmap(),
+                    "Image " + target.file.name,
+                    Modifier.fillMaxWidth().heightIn(min = 72.dp, max = 268.dp),
+                    contentScale = ContentScale.Fit,
+                )
+            Row(
+                Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (bmp == null && online && !failed)
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                else Glyph(Symbol.Eye, size = 18)
+                Text(
+                    target.file.name,
+                    Modifier.weight(1f).padding(start = 9.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                Text(
+                    if (failed) "Retry" else "View",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FileDialog(viewer: Viewer, target: FileTarget, session: Session) {
+    val activity = LocalActivity.current as MainActivity
+    val close = { viewer.current = null }
+    var result by remember { mutableStateOf<FileResult?>(null) }
+    var attempt by remember { mutableIntStateOf(0) }
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(attempt, owner) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            if (result == null) result = viewer.client.preview(session, target.file.path, false)
+        }
+    }
+    Dialog(
+        onDismissRequest = close,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.safeDrawingPadding()) {
+                Row(
+                    Modifier.padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = close) { Icon(Icons.Default.Close, "Close preview") }
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            target.file.name,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            viewer.client.name + " · " + session.title,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    val ready = result as? FileResult.Ready
+                    if (ready != null && !ready.truncated)
+                        TextButton(onClick = { activity.saveCopy(target, ready.bytes) }) {
+                            Text("Save a copy")
+                        }
+                }
+                HorizontalDivider()
+                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    when (val item = result) {
+                        null -> CircularProgressIndicator()
+                        is FileResult.Failed ->
+                            Column(
+                                Modifier.padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(item.reason)
+                                TextButton(
+                                    onClick = {
+                                        result = null
+                                        attempt++
+                                    }
+                                ) {
+                                    Text("Retry")
+                                }
+                            }
+                        is FileResult.Ready ->
+                            when {
+                                item.bitmap != null -> ZoomImage(item.bitmap, target.file.name)
+                                item.kind == "text" -> TextFile(target.file, item)
+                                item.kind == "pdf" && Build.VERSION.SDK_INT >= 28 ->
+                                    PdfDocument(item.bytes)
+                                else ->
+                                    Text(
+                                        "Use Save a copy to view this file in another app.",
+                                        Modifier.padding(24.dp),
+                                    )
+                            }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TextFile(file: Destination.File, item: FileResult.Ready) {
+    val text = remember(item) { item.bytes.toString(Charsets.UTF_8) }
+    val markdown =
+        file.name.substringAfterLast('.').lowercase() in setOf("md", "markdown") &&
+            text.length <= 32768
+    var rendered by remember { mutableStateOf(markdown) }
+    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
+        if (item.truncated)
+            Text(
+                "Partial preview · beginning of file only",
+                Modifier.padding(top = 12.dp),
+                color = MaterialTheme.colorScheme.secondary,
+            )
+        if (markdown)
+            TextButton(onClick = { rendered = !rendered }) {
+                Text(if (rendered) "Show source" else "Render Markdown")
+            }
+        key(rendered) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 14.dp)
+            ) {
+                if (rendered) Markdown(text)
+                else
+                    SelectionContainer {
+                        Text(
+                            text.ifEmpty { "Empty file" },
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZoomImage(bitmap: Bitmap, label: String) {
+    var scale by remember(bitmap) { mutableFloatStateOf(1f) }
+    var shift by remember(bitmap) { mutableStateOf(Offset.Zero) }
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
+        val width = constraints.maxWidth
+        val height = constraints.maxHeight
+        val transform = rememberTransformableState { zoom, pan, _ ->
+            scale = (scale * zoom).coerceIn(1f, 6f)
+            val x = width * (scale - 1) / 2
+            val y = height * (scale - 1) / 2
+            shift = Offset((shift.x + pan.x).coerceIn(-x, x), (shift.y + pan.y).coerceIn(-y, y))
+        }
+        Image(
+            bitmap.asImageBitmap(),
+            label,
+            Modifier.fillMaxSize()
+                .transformable(transform)
+                .pointerInput(bitmap) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            scale = if (scale > 1f) 1f else 2.5f
+                            shift = Offset.Zero
+                        }
+                    )
+                }
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = shift.x
+                    translationY = shift.y
+                },
+            contentScale = ContentScale.Fit,
+        )
+    }
+}
+
+@Composable
+private fun PdfDocument(bytes: ByteArray) {
+    val context = LocalContext.current.applicationContext
+    var count by remember { mutableIntStateOf(0) }
+    var index by remember { mutableIntStateOf(0) }
+    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    LaunchedEffect(bytes) {
+        try {
+            context.withPdf(bytes) { pdf, total ->
+                count = total
+                snapshotFlow { index }
+                    .collect { i ->
+                        bitmap = null
+                        bitmap = withContext(Dispatchers.IO) { checkNotNull(pdf.page(i)) }
+                    }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
+        }
+    }
+    Column(Modifier.fillMaxSize()) {
+        Box(
+            Modifier.fillMaxWidth()
+                .weight(1f)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .padding(10.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            val page = bitmap
+            if (failed) Text("Cannot display this PDF. Try saving a copy.")
+            else if (page == null) CircularProgressIndicator()
+            else ZoomImage(page, "PDF page " + (index + 1))
+        }
+        if (count > 0 && !failed)
+            Row(
+                Modifier.fillMaxWidth().padding(10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = { index-- }, enabled = index > 0 && bitmap != null) {
+                    Text("Previous")
+                }
+                Text("Page ${index+1} of $count")
+                TextButton(onClick = { index++ }, enabled = index < count - 1 && bitmap != null) {
+                    Text("Next")
+                }
+            }
+    }
+}
