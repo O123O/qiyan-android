@@ -29,6 +29,65 @@ private fun Toggle(title: String, checked: Boolean, onChange: (Boolean) -> Unit)
     }
 }
 
+@Composable
+private fun DeliverySettings(client: Client) {
+    val alerts = client.alerts
+    val choice = alerts.delivery
+    val colors = MaterialTheme.colorScheme
+    var choosing by remember { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable { choosing = true },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Delivery", Modifier.weight(1f), fontSize = 16.sp)
+        TextButton(onClick = { choosing = true }) { Text(choice.label) }
+    }
+    Text(
+        if (!client.supportsPresence && client.online)
+            "Update the server for Web UI detection and final results."
+        else choice.description,
+        color = colors.onSurfaceVariant,
+        fontSize = 13.sp,
+        lineHeight = 19.sp,
+    )
+    if (choice == Delivery.Automatic || choice == Delivery.Phone) {
+        Toggle("Always alert on failures and blocks", alerts.urgent) { alerts.delivery(choice, it) }
+    }
+    if (choosing)
+        AlertDialog(
+            onDismissRequest = { choosing = false },
+            title = { Text("Notification delivery") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    for (mode in Delivery.entries) {
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clickable {
+                                    choosing = false
+                                    if (mode != choice) alerts.delivery(mode)
+                                }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(mode == choice, onClick = null)
+                            Column(Modifier.padding(start = 14.dp)) {
+                                Text(mode.label, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    mode.description,
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { choosing = false }) { Text("Cancel") } },
+        )
+    HorizontalDivider(Modifier.padding(vertical = 10.dp))
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsSheet(client: Client, close: () -> Unit) {
@@ -104,6 +163,7 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                             Text(if (denied) "Open Android settings" else "Enable notifications")
                         }
                     } else {
+                        DeliverySettings(client)
                         if (client.push.config != null) {
                             Toggle("Google push alerts", client.push.enabled) {
                                 if (it) client.push.start()
@@ -114,7 +174,7 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                             }
                             Text(
                                 client.push.message.ifEmpty {
-                                    "Uses this server’s Firebase project. Google receives a delivery ID, a random event ID and any encrypted preview."
+                                    "Uses this server’s Firebase project. Google receives installation, pairing and event IDs and any encrypted preview."
                                 },
                                 fontSize = 13.sp,
                                 lineHeight = 19.sp,

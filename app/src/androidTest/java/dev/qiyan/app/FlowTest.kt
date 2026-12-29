@@ -119,6 +119,12 @@ class FlowTest {
                 """{"kind":"turn-finished","conversation":{"kind":"worker","nickname":"mobile"}}"""
             )
         ui.runOnIdle {
+            assertTrue(app.viewing(home.route, "worker:mobile"))
+            home.alerts.receive(data, home.sessions)
+        }
+        assertFalse(manager.activeNotifications.any { it.tag == "${home.route}/worker:mobile" })
+        tap("Back")
+        ui.runOnIdle {
             home.alerts.receive(data, home.sessions)
             office.alerts.receive(data, office.sessions)
         }
@@ -130,6 +136,8 @@ class FlowTest {
                 .first { it.tag == "${office.route}/worker:mobile" }
                 .notification
         assertEquals("Work · mobile", note.extras.getString(android.app.Notification.EXTRA_TITLE))
+        ui.onNodeWithText("mobile").performClick()
+        awaitText("Draft on Home")
         note.contentIntent.send()
         awaitText("Read-only device")
         assertSame(office, app.current)
@@ -179,15 +187,22 @@ class FlowTest {
         ui.runOnIdle { active.connect() }
         awaitText("Online")
         tap("Connection settings")
+        assertTrue(active.supportsPresence)
+        ui.onNodeWithText("Automatic").performClick()
+        ui.onNodeWithText("Phone session only").performClick()
+        ui.waitUntil(10000) { active.online && active.alerts.delivery == Delivery.Phone }
+        ui.onNodeWithText("Phone session only").performClick()
+        ui.onNodeWithText("Automatic").performClick()
+        ui.waitUntil(10000) { active.online && active.alerts.delivery == Delivery.Automatic }
         ui.onNodeWithText("Rich notifications").performScrollTo().performClick()
         ui.waitUntil(10000) { active.online && active.alerts.previews }
         ui.onNodeWithText("Background monitoring").performScrollTo().performClick()
         ui.waitUntil(5000) {
             manager.activeNotifications.any { it.notification.channelId == "monitor" }
         }
-        ui.onNodeWithText("Quiet hours").performClick()
+        ui.onNodeWithText("Quiet hours").performScrollTo().performClick()
         ui.onNodeWithText("From 22:00").assertExists()
-        ui.onNodeWithText("Quiet hours").performClick()
+        ui.onNodeWithText("Quiet hours").performScrollTo().performClick()
         ui.onNodeWithText("Done").performScrollTo().performClick()
         // Exercise the data-only receiver without contacting Google or enrolling a device.
         val registrationThread =
@@ -294,7 +309,14 @@ class FlowTest {
         tap("Send")
         awaitText(marker)
         awaitText("All done. " + marker)
-        ui.waitUntil(8000) {
+        Thread.sleep(5500)
+        assertFalse(manager.activeNotifications.any { it.tag == "${active.route}/worker:mobile" })
+        val next = "Away " + marker
+        ui.onNodeWithTag("composer").performTextInput(next)
+        tap("Send")
+        awaitText("All done. " + next)
+        tap("Back")
+        ui.waitUntil(9000) {
             manager.activeNotifications.any { it.tag == "${active.route}/worker:mobile" }
         }
         val notification =
@@ -302,9 +324,11 @@ class FlowTest {
                 .first { it.tag == "${active.route}/worker:mobile" }
                 .notification
         assertEquals(
-            "All done. " + marker,
+            "All done. " + next,
             notification.extras.getString(android.app.Notification.EXTRA_TEXT),
         )
+        ui.onNodeWithText("mobile").performClick()
+        awaitText("Trace")
         if (android.os.Build.VERSION.SDK_INT >= 31) {
             val reply = notification.actions.single()
             assertTrue(reply.isAuthenticationRequired)
@@ -346,6 +370,9 @@ class FlowTest {
         ui.onNodeWithTag("objective").performTextReplacement("Build for Android")
         ui.onNodeWithText("Set goal").performClick()
         awaitText("Build for Android")
+        tap("Goal")
+        ui.onNodeWithText("Cancel goal").performClick()
+        ui.waitUntil(5000) { client.selected?.goal == "" }
         tap("Back")
         ui.onNodeWithText("QiYan").performClick()
         ui.onNodeWithTag("composer").performTextInput(marker)

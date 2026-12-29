@@ -32,6 +32,21 @@ fun Context.canNotify() =
         checkSelfPermission(POST) == PackageManager.PERMISSION_GRANTED) &&
         getSystemService(NotificationManager::class.java).areNotificationsEnabled()
 
+enum class Delivery(val wire: String, val label: String, val description: String) {
+    Automatic(
+        "automatic",
+        "Automatic",
+        "Stay quiet while you work in the Web UI or read this chat.",
+    ),
+    Always("always", "Always", "Notify even while using the Web UI or reading this chat."),
+    Phone(
+        "phone",
+        "Phone session only",
+        "Start when you use this server on your phone. Pause when you return to the Web UI.",
+    ),
+    Off("off", "Off", "Silence conversation alerts from this server."),
+}
+
 class Alerts(private val app: QiYanApp, private val route: String) {
     private val prefs = app.prefs("alerts", route)
     private val manager = app.getSystemService(NotificationManager::class.java)
@@ -40,6 +55,27 @@ class Alerts(private val app: QiYanApp, private val route: String) {
 
     val locked
         get() = app.locked
+
+    var delivery by
+        mutableStateOf(
+            Delivery.entries.find { it.wire == prefs.getString("delivery", null) }
+                ?: Delivery.Automatic
+        )
+        private set
+
+    var urgent by mutableStateOf(prefs.getBoolean("urgent", false))
+        private set
+
+    fun delivery(mode: Delivery, important: Boolean = urgent) {
+        delivery = mode
+        urgent = important
+        prefs.edit {
+            putString("delivery", mode.wire)
+            putBoolean("urgent", important)
+        }
+        if (mode == Delivery.Off) dismissDetails()
+        app.client(route)?.connect()
+    }
 
     var previews by mutableStateOf(prefs.getBoolean("previews", false))
         private set
@@ -127,6 +163,8 @@ class Alerts(private val app: QiYanApp, private val route: String) {
         dismissDetails()
         prefs.edit { clear() }
         previews = false
+        delivery = Delivery.Automatic
+        urgent = false
         muted = emptySet()
         quiet = false
         start = 1320
@@ -227,6 +265,8 @@ class Alerts(private val app: QiYanApp, private val route: String) {
         val s = sessions.find { it.key == key } ?: return
         if (
             !app.canNotify() ||
+                delivery == Delivery.Off ||
+                (delivery != Delivery.Always && app.viewing(route, key)) ||
                 key in muted ||
                 (quiet && quietNow(start, end, LocalTime.now().toSecondOfDay() / 60))
         )
