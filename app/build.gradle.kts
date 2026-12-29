@@ -10,8 +10,8 @@ android {
         applicationId = "dev.qiyan.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 7
-        versionName = "0.6.0"
+        versionCode = 8
+        versionName = "0.6.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
@@ -39,6 +39,8 @@ dependencies {
     implementation(bom)
     implementation(platform("com.google.firebase:firebase-bom:35.3.0"))
     implementation("com.google.firebase:firebase-messaging")
+    // Play services pulls an older Fragment that predates Activity Result contracts.
+    constraints { implementation("androidx.fragment:fragment:1.8.9") }
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")

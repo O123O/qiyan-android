@@ -12,8 +12,18 @@ import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import java.time.LocalTime
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import okhttp3.Call
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 
 internal const val CLOUD_ID = 55
 
@@ -28,6 +38,96 @@ private fun Context.options(route: String) =
 
 private fun Context.activePush() =
     hosts.routes.mapNotNull { route -> options(route)?.let { route to it } }
+
+private val publishing = ConcurrentHashMap<String, Call>()
+
+internal data class PushUpdate(
+    val route: String,
+    val fid: String? = null,
+    val attempt: String? = null,
+    val config: PushConfig? = null,
+    val previews: Boolean = false,
+    val muted: Set<String> = emptySet(),
+) {
+    fun body(): JSONObject =
+        JSONObject()
+            .put("fid", fid ?: JSONObject.NULL)
+            .put("route", route)
+            .put("senderId", config?.senderId)
+            .put("previews", previews)
+            .put("muted", JSONArray(muted.toList()))
+
+    fun refreshOffline(
+        current: () -> PushUpdate?,
+        authenticate: () -> Grant?,
+        send: (String) -> Unit,
+    ) {
+        if (fid == null || config == null || attempt == null || current() != this) return
+        val grant = authenticate() ?: return
+        if (grant.pushAvailable && grant.pushConfig == config && current() == this)
+            send(grant.token)
+    }
+
+    fun publish(app: QiYanApp, identity: Identity, http: OkHttpClient, token: String): Boolean {
+        val request =
+            Request.Builder()
+                .url(identity.origin + "/api/device/push")
+                .header("Authorization", "Bearer $token")
+                .header("X-QiYan-Device", "1")
+                .post(body().toString().toRequestBody("application/json".toMediaType()))
+                .build()
+        val call = http.newCall(request)
+        // A foreground sync can supersede a cold registration in the same process.
+        publishing.compute(route) { _, old ->
+            if (app.pushUpdate(route, identity) != this) old
+            else {
+                old?.cancel()
+                call
+            }
+        }
+        if (publishing[route] !== call) return false
+        try {
+            return call.execute().use { response ->
+                if (!response.isSuccessful) return@use false
+                val key =
+                    if (previews) {
+                        val source = response.body!!.source()
+                        if (source.request(1025)) return@use false
+                        JSONObject(source.readUtf8()).optString("previewKey").ifEmpty {
+                            return@use false
+                        }
+                    } else null
+                if (publishing[route] !== call || app.pushUpdate(route, identity) != this)
+                    return@use false
+                val vault = Credentials(app, route)
+                if (key == null) vault.delete(identity.alertAlias())
+                else {
+                    identity.installAlertKey(key)
+                    if (app.pushUpdate(route, identity)?.previews != true)
+                        vault.delete(identity.alertAlias())
+                }
+                true
+            }
+        } finally {
+            publishing.remove(route, call)
+        }
+    }
+}
+
+internal fun QiYanApp.pushUpdate(route: String, identity: Identity): PushUpdate? {
+    if (route !in routes || Credentials(this, route).identity() != identity) return null
+    val enrollment = cloud(route)
+    if (enrollment.getBoolean("remove", false)) return PushUpdate(route)
+    val settings = prefs("alerts", route)
+    return PushUpdate(
+        route,
+        enrollment.getString("fid", null) ?: return null,
+        enrollment.getString("attempt", null) ?: return null,
+        enrollment.config(identity.id) ?: return null,
+        !locked && settings.getBoolean("previews", false),
+        settings.getStringSet("muted", emptySet()).orEmpty().toSet(),
+    )
+}
 
 fun Context.restoreCloud() {
     for (route in hosts.routes) {
@@ -123,6 +223,7 @@ class Push(private val app: QiYanApp, private val route: String) {
             clear()
             putBoolean("remove", true)
         }
+        publishing.remove(route)?.cancel()
         val vault = Credentials(app, route)
         vault.identity()?.let { vault.delete(it.alertAlias()) }
         val manager = app.getSystemService(NotificationManager::class.java)
@@ -153,15 +254,39 @@ class Push(private val app: QiYanApp, private val route: String) {
 // Only the current pairing can publish a registration. An old callback may arrive
 // after a user turned push off or completed a new pairing in the same process.
 private fun registered(context: Context, route: String, fid: String, attempt: String) {
-    val prefs = context.cloud(route)
-    if (
-        prefs.getString("attempt", null) != attempt ||
-            prefs.config(Credentials(context, route).identity()?.id) == null
-    )
-        return
+    val app = context.hosts
+    val prefs = app.cloud(route)
+    val vault = Credentials(app, route)
+    val identity = vault.identity() ?: return
+    if (prefs.getString("attempt", null) != attempt || prefs.config(identity.id) == null) return
     if (prefs.getString("fid", null) == fid) return
     prefs.edit { putString("fid", fid) }
-    context.hosts.client(route)?.syncPush()
+    val client = app.client(route)
+    if (client != null && client.online) return client.syncPush()
+
+    // No UI or monitor is required. Try once without creating sockets or starting a retry loop.
+    // A later foreground connection will reconcile saved settings if the server is unreachable.
+    val update = app.pushUpdate(route, identity) ?: return
+    registrationWorker.execute {
+        runCatching {
+            update.refreshOffline(
+                current = {
+                    if (app.client(route)?.online == true) null else app.pushUpdate(route, identity)
+                },
+                authenticate = { vault.grant(registrationHttp, identity) },
+                send = { update.publish(app, identity, registrationHttp, it) },
+            )
+        }
+    }
+}
+
+private val registrationHttp by lazy {
+    OkHttpClient.Builder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .callTimeout(3, TimeUnit.SECONDS)
+        .build()
 }
 
 class PushService : FirebaseMessagingService() {
@@ -211,9 +336,35 @@ fun showCloudAlert(
     val route = source ?: return
     val prefs = context.cloud(route)
     val identity = Credentials(context, route).identity() ?: return
-    if (!prefs.getBoolean("optIn", false) || !context.canNotify()) return
+    if (!prefs.getBoolean("optIn", false)) return
     val event = data["event"] ?: return
     if (runCatching { UUID.fromString(event).toString() }.getOrNull() != event) return
+    val attempt = prefs.getString("attempt", null)
+    val detail = data["box"]?.let { identity.preview(event, it) }
+    // Keep decryption on the Firebase worker. Serialize the final checks and notification
+    // with opt-out, privacy changes and disconnect, before the service callback returns.
+    runBlocking(Dispatchers.Main.immediate) {
+        postCloudAlert(context.hosts, route, identity, attempt, event, detail)
+    }
+}
+
+internal fun postCloudAlert(
+    context: QiYanApp,
+    route: String,
+    identity: Identity,
+    attempt: String?,
+    event: String,
+    detail: Preview?,
+) {
+    val prefs = context.cloud(route)
+    if (
+        route !in context.routes ||
+            !prefs.getBoolean("optIn", false) ||
+            prefs.getString("attempt", null) != attempt ||
+            identity != Credentials(context, route).identity() ||
+            !context.canNotify()
+    )
+        return
     val settings = context.prefs("alerts", route)
     if (settings.getString("cursor", null) == event || !markFirst(context, event, route)) return
     if (
@@ -225,32 +376,22 @@ fun showCloudAlert(
             )
     )
         return
+    val delivery = settings.getString("delivery", null)
+    if (delivery == Delivery.Off.wire) return
+    if (detail != null && delivery != Delivery.Always.wire && context.viewing(route, detail.key))
+        return
+    if (detail != null && settings.getStringSet("muted", emptySet())?.contains(detail.key) == true)
+        return
     val manager = context.getSystemService(NotificationManager::class.java)
     manager.createNotificationChannel(
         NotificationChannel(CHANNEL, "Conversation updates", NotificationManager.IMPORTANCE_DEFAULT)
     )
-    val delivery = settings.getString("delivery", null)
-    if (delivery == Delivery.Off.wire) return
-    val detail = data["box"]?.let { identity.preview(event, it) }
-    if (
-        detail != null &&
-            delivery != Delivery.Always.wire &&
-            context.hosts.viewing(route, detail.key)
-    )
-        return
-    if (detail != null && settings.getStringSet("muted", emptySet())?.contains(detail.key) == true)
-        return
-    val visible =
-        detail != null &&
-            settings.getBoolean("previews", false) &&
-            !context.hosts.locked &&
-            !context.getSystemService(KeyguardManager::class.java).isDeviceLocked
-    if (!prefs.getBoolean("optIn", false) || identity != Credentials(context, route).identity())
-        return
-    if (visible) {
+    val unlocked =
+        !context.locked && !context.getSystemService(KeyguardManager::class.java).isDeviceLocked
+    if (detail != null && settings.getBoolean("previews", false) && unlocked) {
         val alert =
             genericAlert(context)
-                .setColor(swatches[context.hosts.tint(route)].toInt())
+                .setColor(swatches[context.tint(route)].toInt())
                 .setContentIntent(openChat(context, detail.key, route))
                 .setCategory(Notification.CATEGORY_MESSAGE)
                 .details(
@@ -263,10 +404,7 @@ fun showCloudAlert(
         manager.notify("$route/${detail.key}", CLOUD_ID, alert)
     } else {
         val builder = genericAlert(context).setContentIntent(openChat(context, null, route))
-        if (
-            !context.hosts.locked &&
-                !context.getSystemService(KeyguardManager::class.java).isDeviceLocked
-        )
+        if (unlocked)
             builder
                 .setContentTitle(context.serverTitle(route, "QiYan"))
                 .setPublicVersion(genericAlert(context).build())

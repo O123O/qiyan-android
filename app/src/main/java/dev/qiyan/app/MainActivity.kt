@@ -9,6 +9,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
+import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.activity.viewModels
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.DragInteraction
@@ -43,6 +45,8 @@ import androidx.compose.ui.text.input.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import io.noties.markwon.Markwon
 import kotlinx.coroutines.launch
 
@@ -57,12 +61,60 @@ const val LOCAL = "android.permission.ACCESS_LOCAL_NETWORK"
 private val LocalMarkdown = staticCompositionLocalOf<Markwon> { error("Missing markdown renderer") }
 
 class MainActivity : ComponentActivity() {
-    private val screen by viewModels<Screen>()
+    internal val screen by viewModels<Screen>()
     private val client
         get() = screen.client
 
+    // The app lock removes Chat and Setup while an external activity is open.
+    private val document = registerForActivityResult(OpenDocument()) { screen.documentResult(it) }
+    private val scan = registerForActivityResult(ScanContract()) { screen.scanResult(it.contents) }
+    private val localPermission =
+        registerForActivityResult(RequestPermission()) {
+            // Public HTTPS servers can still be reached without local network access.
+            screen.permissionResult()
+        }
+
+    internal fun chooseDocument(source: Client, session: Session) {
+        val current = screen.document
+        if (current != null && current.uri == null) return
+        if (source !== client || client.readOnly || !session.matches(client.selected)) return
+        screen.document = PendingDocument(source.route, session.key, session.mapping)
+        document.launch(arrayOf("*/*"))
+    }
+
+    internal fun scanInvitation(source: Client) {
+        if (screen.scanning != null || screen.requestingPermission != null) return
+        if (source !== client || source.link != Link.Setup) return
+        screen.scanning = source.route
+        scan.launch(
+            ScanOptions()
+                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                .setBeepEnabled(false)
+                .setOrientationLocked(false)
+                .setPrompt("Scan the code in Linked devices")
+        )
+    }
+
+    internal fun confirmInvitation(source: Client, invite: Invitation) {
+        if (screen.requestingPermission != null) return
+        if (screen.invitationFor(source) !== invite) return
+        screen.pendingInvite = null
+        if (
+            Build.VERSION.SDK_INT >= 37 &&
+                checkSelfPermission(LOCAL) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            screen.requestingPermission = source.route to invite
+            localPermission.launch(LOCAL)
+        } else source.pair(invite)
+    }
+
     private var gated by mutableStateOf(false)
     private var prompt: android.os.CancellationSignal? = null
+
+    override fun onStart() {
+        super.onStart()
+        screen.start()
+    }
 
     override fun onResume() {
         super.onResume()
@@ -81,7 +133,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations && client.alerts.locked) gated = true
+        if (!isChangingConfigurations) {
+            screen.stop()
+            if (client.alerts.locked) gated = true
+        }
         super.onStop()
     }
 
@@ -132,6 +187,13 @@ class MainActivity : ComponentActivity() {
         gated = client.alerts.locked
         if (savedInstanceState == null) (application as QiYanApp).open(intent)
         setContent {
+            if (Build.VERSION.SDK_INT < 33) {
+                val secure = client.alerts.locked
+                SideEffect {
+                    val flag = android.view.WindowManager.LayoutParams.FLAG_SECURE
+                    if (secure) window.addFlags(flag) else window.clearFlags(flag)
+                }
+            }
             val palette =
                 if (isSystemInDarkTheme())
                     darkColorScheme(
@@ -499,7 +561,7 @@ private fun GoalDialog(client: Client, s: Session, close: () -> Unit) {
                     val paused = s.goalStatus == "paused"
                     TextButton(
                         onClick = {
-                            client.goal(if (paused) "resume" else "pause")
+                            client.goal(s, if (paused) "resume" else "pause")
                             close()
                         }
                     ) {
@@ -507,7 +569,7 @@ private fun GoalDialog(client: Client, s: Session, close: () -> Unit) {
                     }
                     TextButton(
                         onClick = {
-                            client.goal("cancel")
+                            client.goal(s, "cancel")
                             close()
                         }
                     ) {
@@ -520,7 +582,7 @@ private fun GoalDialog(client: Client, s: Session, close: () -> Unit) {
             TextButton(
                 enabled = text.isNotBlank() && text.length <= 16000,
                 onClick = {
-                    client.goal("set", text)
+                    client.goal(s, "set", text)
                     close()
                 },
             ) {
@@ -535,9 +597,9 @@ private fun GoalDialog(client: Client, s: Session, close: () -> Unit) {
 private fun Chat(client: Client, s: Session) {
     BackHandler { client.select(null) }
     var goal by remember { mutableStateOf(false) }
-    var stop by remember { mutableStateOf(false) }
+    var stop by remember(s.turn) { mutableStateOf(false) }
     if (goal) GoalDialog(client, s) { goal = false }
-    if (stop)
+    if (stop && !client.readOnly && client.online)
         AlertDialog(
             onDismissRequest = { stop = false },
             title = { Text("Stop this turn?") },
@@ -545,7 +607,7 @@ private fun Chat(client: Client, s: Session) {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        client.interrupt()
+                        client.interrupt(s)
                         stop = false
                     }
                 ) {
@@ -624,12 +686,7 @@ private fun Chat(client: Client, s: Session) {
                         tint = if (s.goal.isEmpty()) muted else colors.secondary,
                     )
                 }
-            if (
-                !client.readOnly &&
-                    (s.status == "working" ||
-                        client.rows.lastOrNull()?.state == "streaming" ||
-                        client.status.isNotEmpty())
-            )
+            if (!client.readOnly && s.turn.isNotBlank())
                 IconButton(enabled = client.online, onClick = { stop = true }) {
                     Glyph(Symbol.Stop, "Stop turn", tint = colors.secondary)
                 }
@@ -720,7 +777,7 @@ private fun Chat(client: Client, s: Session) {
         else
             Composer(client, s) {
                 follow = true
-                client.send()
+                client.send(s)
                 scope.launch { scroll.scrollToItem(0) }
             }
     }
@@ -778,7 +835,7 @@ private fun Composer(client: Client, s: Session, onSend: () -> Unit) {
             Attach(client, s)
             BasicTextField(
                 value = client.draft,
-                onValueChange = { client.draft = it },
+                onValueChange = { client.editDraft(s, it) },
                 modifier =
                     Modifier.weight(1f)
                         .testTag("composer")
@@ -852,7 +909,7 @@ private fun Bubble(row: Row, s: Session, client: Client) {
                 ) {
                     Row(
                         Modifier.clip(CircleShape)
-                            .clickable(enabled = client.online) { client.showTrace(row.turn) }
+                            .clickable(enabled = client.online) { client.showTrace(s, row.turn) }
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {

@@ -51,7 +51,15 @@ private fun DeliverySettings(client: Client) {
         lineHeight = 19.sp,
     )
     if (choice == Delivery.Automatic || choice == Delivery.Phone) {
-        Toggle("Always alert on failures and blocks", alerts.urgent) { alerts.delivery(choice, it) }
+        Toggle("Allow failure and block alerts while using the Web UI", alerts.urgent) {
+            alerts.delivery(choice, it)
+        }
+        Text(
+            "Quiet hours and mutes still apply. The chat you’re reading stays silent.",
+            color = colors.onSurfaceVariant,
+            fontSize = 13.sp,
+            lineHeight = 19.sp,
+        )
     }
     if (choosing)
         AlertDialog(
@@ -162,50 +170,67 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                         ) {
                             Text(if (denied) "Open Android settings" else "Enable notifications")
                         }
-                    } else {
-                        DeliverySettings(client)
-                        if (client.push.config != null) {
-                            Toggle("Google push alerts", client.push.enabled) {
-                                if (it) client.push.start()
-                                else {
-                                    client.push.stop()
-                                    client.syncPush()
-                                }
+                        if (client.push.enabled || alerts.previews || alerts.watching)
+                            Text(
+                                "Android is blocking notifications. You can still turn off the features below.",
+                                color = colors.onSurfaceVariant,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                            )
+                    } else DeliverySettings(client)
+                    val showPush = client.push.enabled || (granted && client.push.config != null)
+                    if (showPush) {
+                        Toggle("Google push alerts", client.push.enabled) {
+                            if (it) client.push.start()
+                            else {
+                                client.push.stop()
+                                client.syncPush()
                             }
-                            Text(
-                                client.push.message.ifEmpty {
-                                    "Uses this server’s Firebase project. Google receives installation, pairing and event IDs and any encrypted preview."
-                                },
-                                fontSize = 13.sp,
-                                lineHeight = 19.sp,
-                                color = colors.onSurfaceVariant,
-                            )
-                            HorizontalDivider(
-                                Modifier.padding(top = 10.dp),
-                                color = colors.outlineVariant,
-                            )
                         }
-                        if (client.pushAvailable && client.push.config == null) {
-                            Text(
-                                "Google push needs Android configuration on this server. You can still use background monitoring.",
-                                fontSize = 13.sp,
-                                lineHeight = 19.sp,
-                                color = colors.onSurfaceVariant,
-                            )
+                        Text(
+                            "Google receives installation, pairing and event IDs and any encrypted preview through this server’s Firebase project.",
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                    if ((granted || !client.push.enabled) && client.push.message.isNotBlank())
+                        Text(
+                            client.push.message,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            color = colors.onSurfaceVariant,
+                        )
+                    if (showPush)
+                        HorizontalDivider(
+                            Modifier.padding(top = 10.dp),
+                            color = colors.outlineVariant,
+                        )
+                    if (granted && client.pushAvailable && client.push.config == null) {
+                        Text(
+                            "Google push needs Android configuration on this server. You can still use background monitoring.",
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                    if (alerts.previews || (granted && !alerts.locked)) {
+                        Toggle("Rich notifications", alerts.previews) {
+                            alerts.previews(it)
+                            client.connect()
                         }
-                        if (!alerts.locked) {
-                            Toggle("Rich notifications", alerts.previews) {
-                                alerts.previews(it)
-                                client.connect()
-                            }
-                            Text(
-                                "Show the worker, task status and up to 160 characters of the reply when unlocked. Push previews are encrypted for this phone.",
-                                fontSize = 13.sp,
-                                lineHeight = 19.sp,
-                                color = colors.onSurfaceVariant,
-                            )
-                            HorizontalDivider(Modifier.padding(top = 10.dp))
-                        }
+                        Text(
+                            if (alerts.locked)
+                                "Previews will resume when you disable Require unlock. Turn off rich notifications to keep them hidden."
+                            else
+                                "Include up to 160 characters of the reply when the phone is unlocked at delivery. Apps with notification access can read the preview.",
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            color = colors.onSurfaceVariant,
+                        )
+                        HorizontalDivider(Modifier.padding(top = 10.dp))
+                    }
+                    if (granted || alerts.watching) {
                         Toggle("Background monitoring", alerts.watching) { alerts.watch(it) }
                         Text(
                             "Keep all linked servers connected after closing the app. Uses more battery.",
@@ -215,6 +240,8 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                         )
                         Spacer(Modifier.height(8.dp))
                         HorizontalDivider(color = colors.outlineVariant)
+                    }
+                    if (granted) {
                         Toggle("Quiet hours", alerts.quiet) { alerts.schedule(it) }
                         if (alerts.quiet) {
                             Row {
@@ -263,7 +290,7 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                     StatusWidget.render(ctx)
                 }
                 Text(
-                    "Use biometrics or screen lock when opening QiYan. Hides worker names and previews and disables quick actions.",
+                    "Use biometrics or screen lock to open QiYan. For all servers, alerts hide worker names and previews and omit Reply and Stop task.",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = colors.onSurfaceVariant,

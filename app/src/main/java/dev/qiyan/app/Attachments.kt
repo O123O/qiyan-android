@@ -5,8 +5,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import android.util.Size
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -15,7 +14,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import okhttp3.*
@@ -47,20 +45,21 @@ class Attachment(private val context: Context, private val uri: Uri) : RequestBo
 
 @Composable
 fun Attach(client: Client, session: Session) {
-    val resolver = LocalContext.current.contentResolver
-    var file by remember { mutableStateOf<Uri?>(null) }
-    val open =
-        rememberLauncherForActivityResult(OpenDocument()) { uri ->
-            file = uri?.takeIf { it.scheme == "content" }
-        }
+    val activity = LocalActivity.current as MainActivity
+    val screen = activity.screen
+    val resolver = activity.contentResolver
     IconButton(
-        onClick = { open.launch(arrayOf("*/*")) },
+        onClick = { activity.chooseDocument(client, session) },
         enabled = client.online && !client.uploading,
     ) {
         if (client.uploading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
         else Icon(Icons.Default.Add, contentDescription = "Attach file or image")
     }
-    val uri = file ?: return
+    val target = screen.document?.takeIf { it.matches(client) } ?: return
+    val uri = target.uri ?: return
+    fun dismiss() {
+        if (screen.document === target) screen.document = null
+    }
     var name by remember(uri) { mutableStateOf("file") }
     var thumbnail by remember(uri) { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(uri) {
@@ -70,7 +69,8 @@ fun Attach(client: Client, session: Session) {
                     resolver
                         .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                         ?.use { if (it.moveToFirst()) it.getString(0) else null }
-                }.getOrNull()
+                }
+                    .getOrNull()
                 val image = runCatching {
                     if (
                         Build.VERSION.SDK_INT >= 29 &&
@@ -78,14 +78,15 @@ fun Attach(client: Client, session: Session) {
                     )
                         resolver.loadThumbnail(uri, Size(560, 420), null)
                     else null
-                }.getOrNull()
+                }
+                    .getOrNull()
                 label to image
             }
         name = label?.take(150) ?: "file"
         thumbnail = image
     }
     AlertDialog(
-        onDismissRequest = { file = null },
+        onDismissRequest = ::dismiss,
         title = { Text("Attach to " + session.title + "?") },
         text = {
             Column {
@@ -101,13 +102,15 @@ fun Attach(client: Client, session: Session) {
         confirmButton = {
             TextButton(
                 onClick = {
-                    client.upload(session, uri, name)
-                    file = null
-                }
+                    if (screen.document === target && target.matches(client))
+                        client.upload(session, uri, name)
+                    dismiss()
+                },
+                enabled = client.online && !client.uploading,
             ) {
                 Text("Upload")
             }
         },
-        dismissButton = { TextButton(onClick = { file = null }) { Text("Cancel") } },
+        dismissButton = { TextButton(onClick = ::dismiss) { Text("Cancel") } },
     )
 }

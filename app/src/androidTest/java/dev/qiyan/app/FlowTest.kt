@@ -47,7 +47,11 @@ class FlowTest {
         ui.onNodeWithText("Enter pairing code").performClick()
         ui.onNodeWithTag("invitation")
             .performTextReplacement("qiyan-pair-v1|" + base + "|" + invite.getString("code"))
-        ui.onNodeWithText("Link phone").performClick()
+        // The keyboard can still be moving the form after the input is replaced.
+        ui.onNodeWithText("Link phone")
+            .performScrollTo()
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        awaitText("Continue")
         ui.onNodeWithText("Continue").performClick()
         awaitText("Check the code")
         val pending = admin("list").getJSONObject("pending")
@@ -60,6 +64,73 @@ class FlowTest {
         ui.onNodeWithText("Save").performClick()
         awaitText("mobile")
         return id
+    }
+
+    @Test
+    fun backgroundLifetime() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val ctx = inst.targetContext
+        if (android.os.Build.VERSION.SDK_INT >= 33)
+            inst.uiAutomation.grantRuntimePermission(ctx.packageName, POST)
+        if (android.os.Build.VERSION.SDK_INT >= 37)
+            inst.uiAutomation.grantRuntimePermission(ctx.packageName, LOCAL)
+        pair("control")
+        val app = ctx.hosts
+        val client = app.current!!
+        ui.onNodeWithText("mobile").performClick()
+        awaitText("Trace")
+        ui.onNodeWithTag("composer").performTextInput("Keep my draft")
+        assertTrue(client.streaming)
+        val screen = ui.activity.screen
+        ui.runOnIdle {
+            val chat = client.selected!!
+            screen.document = PendingDocument(client.route, chat.key, chat.mapping)
+        }
+        val scenario = ui.activityRule.scenario
+        val stopped = androidx.lifecycle.Lifecycle.State.CREATED
+        val resumed = androidx.lifecycle.Lifecycle.State.RESUMED
+        scenario.moveToState(stopped)
+        assertFalse("Stopped activity must release its socket", client.online)
+        scenario.moveToState(resumed)
+        ui.waitUntil(8000) { client.online }
+        awaitText("Keep my draft")
+        awaitText("Trace")
+        ui.runOnIdle {
+            val target = screen.document!!
+            val content = android.net.Uri.parse("content://fixture/test")
+            screen.documentResult(content)
+            assertEquals(content, screen.document?.uri)
+            screen.document = target
+            screen.documentResult(android.net.Uri.parse("file:///test"))
+            assertNull(screen.document)
+            screen.document = target.copy(mapping = "obsolete-mapping")
+            screen.documentResult(content)
+            assertNull(screen.document)
+            var posted = 0
+            val last = client.alerts.live(client) { posted++ }
+            client.alerts.live(client, last) { posted++ }
+            assertEquals(1, posted)
+            app.watch(true)
+        }
+        ui.waitUntil(5000) { app.monitor != null }
+        scenario.moveToState(stopped)
+        assertTrue("Monitor should still be online", client.online)
+        assertFalse("Monitoring must not stream a hidden chat", client.streaming)
+        inst.runOnMainSync { app.watch(false) }
+        inst.waitForIdleSync()
+        assertFalse("Stop monitoring should release the last socket", client.online)
+        scenario.moveToState(resumed)
+        ui.waitUntil(8000) { client.online }
+        awaitText("Keep my draft")
+        ui.runOnIdle {
+            assertTrue(client.streaming)
+            val chat = client.selected!!
+            client.openFromNotification(chat.key, "obsolete-mapping")
+            assertNull(client.selected)
+            assertNotNull(client.error)
+            client.disconnect()
+        }
+        awaitText("Link to QiYan")
     }
 
     @Test
@@ -135,7 +206,12 @@ class FlowTest {
             manager.activeNotifications
                 .first { it.tag == "${office.route}/worker:mobile" }
                 .notification
-        assertEquals("Work · mobile", note.extras.getString(android.app.Notification.EXTRA_TITLE))
+        assertEquals("Work · QiYan", note.extras.getString(android.app.Notification.EXTRA_TITLE))
+        assertEquals(
+            "New activity · Open QiYan to review",
+            note.extras.getString(android.app.Notification.EXTRA_TEXT),
+        )
+        assertTrue(note.actions.isNullOrEmpty())
         ui.onNodeWithText("mobile").performClick()
         awaitText("Draft on Home")
         note.contentIntent.send()
@@ -274,7 +350,8 @@ class FlowTest {
         ui.runOnIdle { active.alerts.lock(true) }
         showCloudAlert(context, packet())
         ui.waitUntil(5000) {
-            manager.activeNotifications.none { it.id == 55 && it.tag != "${active.route}/" }
+            val delivered = manager.activeNotifications.filter { it.id == CLOUD_ID }
+            delivered.singleOrNull()?.tag == "${active.route}/"
         }
         assertEquals(
             "QiYan",

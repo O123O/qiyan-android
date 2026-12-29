@@ -41,4 +41,69 @@ class PushConfigTest {
         assertNull(PushConfig.parse(client().put("apiKey", "bad")))
         assertNull(PushConfig.parse(client().put("private_key", "unexpected")))
     }
+
+    @Test
+    fun offlineRotationPublishesOnceWithTheOriginalSettings() {
+        val config = requireNotNull(PushConfig.parse(client()))
+        val update = PushUpdate("route", "fid", "attempt", config, true, setOf("worker:mobile"))
+        val sent = mutableListOf<String>()
+        update.refreshOffline(
+            current = { update },
+            authenticate = { Grant("access", true, true, config) },
+            send = { sent.add(it) },
+        )
+        assertEquals(listOf("access"), sent)
+        val body = update.body()
+        assertEquals("fid", body.getString("fid"))
+        assertEquals("route", body.getString("route"))
+        assertEquals(config.senderId, body.getString("senderId"))
+        assertEquals("worker:mobile", body.getJSONArray("muted").getString(0))
+        assertTrue(body.getBoolean("previews"))
+        assertFalse(body.has("attempt"))
+    }
+
+    @Test
+    fun offlineRotationRechecksConsentAndProjectAfterAuthentication() {
+        val config = requireNotNull(PushConfig.parse(client()))
+        val update = PushUpdate("route", "fid", "attempt", config, true)
+        val grant = Grant("access", false, true, config)
+        val stale =
+            listOf(
+                null,
+                PushUpdate("route"),
+                update.copy(fid = "new-id"),
+                update.copy(attempt = "new-attempt"),
+                update.copy(previews = false),
+                update.copy(muted = setOf("qiyan")),
+            )
+        for (replacement in stale) {
+            var current: PushUpdate? = update
+            update.refreshOffline(
+                { current },
+                {
+                    current = replacement
+                    grant
+                },
+            ) {
+                fail()
+            }
+            update.refreshOffline({ current }, { error("stale registration") }) { fail() }
+        }
+        val changed = PushConfig.parse(client().put("projectId", "another-project"))
+        update.refreshOffline({ update }, { grant.copy(pushConfig = changed) }) { fail() }
+        update.refreshOffline({ update }, { grant.copy(pushAvailable = false) }) { fail() }
+        update.refreshOffline({ update }, { null }) { fail() }
+    }
+
+    @Test
+    fun optOutClearsServerPreferencesWithoutRegisteringAgain() {
+        val removal = PushUpdate("route")
+        removal.refreshOffline({ removal }, { error("must not authenticate") }) { fail() }
+        val body = removal.body()
+        assertTrue(body.has("fid"))
+        assertTrue(body.isNull("fid"))
+        assertFalse(body.has("senderId"))
+        assertFalse(body.getBoolean("previews"))
+        assertEquals(0, body.getJSONArray("muted").length())
+    }
 }

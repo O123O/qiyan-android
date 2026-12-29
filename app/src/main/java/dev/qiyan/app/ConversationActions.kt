@@ -1,0 +1,35 @@
+package dev.qiyan.app
+
+import java.util.UUID
+import org.json.JSONObject
+
+// Each edit has its own identity, including retyping the same text while a send is pending.
+internal class Draft(val text: String) {
+    // Allocate only when sending. A lost HTTP response leaves this ID on the draft.
+    val clientId by lazy(LazyThreadSafetyMode.NONE) { UUID.randomUUID().toString() }
+}
+
+internal fun MutableMap<String, Draft>.acknowledge(key: String, sent: Draft) {
+    if (this[key] === sent) remove(key)
+}
+
+internal fun Session.matches(current: Session?) =
+    current != null && current.key == key && current.mapping == mapping
+
+internal fun Session.messageBody(draft: Draft) =
+    JSONObject()
+        .put("mappingId", mapping)
+        .put("clientId", draft.clientId)
+        .put("text", draft.text.trim())
+
+internal fun Session.interruptBody(current: Session?): JSONObject? {
+    if (turn.isBlank() || !matches(current) || current?.turn != turn) return null
+    return JSONObject().put("mappingId", mapping).put("turnId", turn)
+}
+
+internal fun Session.goalBody(action: String, objective: String?) =
+    JSONObject()
+        .put("mappingId", mapping)
+        .put("requestId", UUID.randomUUID().toString())
+        .put("action", action)
+        .put("objective", objective?.trim())
