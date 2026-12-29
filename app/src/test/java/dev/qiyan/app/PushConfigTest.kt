@@ -22,6 +22,16 @@ class PushConfigTest {
     }
 
     @Test
+    fun sharingRequiresTheSameFirebaseAndroidApp() {
+        val config = requireNotNull(PushConfig.parse(client()))
+        fun same(other: JSONObject) = config.sameApp(requireNotNull(PushConfig.parse(other)))
+        assertTrue(same(client()))
+        assertFalse(same(client().put("projectId", "sample-other")))
+        assertFalse(same(client().put("appId", "1:123456789012:android:fff")))
+        assertFalse(same(client().put("senderId", "123").put("appId", "1:123:android:abcdef")))
+    }
+
+    @Test
     fun malformedOptionsDisablePush() {
         assertNull(PushConfig.parse(null))
         assertNull(PushConfig.parse(JSONObject()))

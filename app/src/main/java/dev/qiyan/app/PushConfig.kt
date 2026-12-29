@@ -42,6 +42,9 @@ private constructor(
 
     override fun toString() = "PushConfig(redacted)"
 
+    fun sameApp(other: PushConfig) =
+        other.projectId == projectId && other.senderId == senderId && other.appId == appId
+
     fun initialize(context: Context): FirebaseApp {
         val options =
             FirebaseOptions.Builder()
@@ -52,7 +55,11 @@ private constructor(
                 .build()
         val current = runCatching { FirebaseApp.getInstance() }.getOrNull()
         if (current != null) {
-            check(current.options == options)
+            check(
+                current.options.applicationId == appId &&
+                    current.options.projectId == projectId &&
+                    current.options.gcmSenderId == senderId
+            )
             return current
         }
         return FirebaseApp.initializeApp(context.applicationContext, options)

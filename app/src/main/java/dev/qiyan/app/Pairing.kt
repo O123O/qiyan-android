@@ -2,6 +2,7 @@ package dev.qiyan.app
 
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.*
@@ -25,6 +26,12 @@ fun Setup(client: Client) {
     var text by remember { mutableStateOf("") }
     var pending by remember { mutableStateOf<Invitation?>(null) }
     val busy = client.link == Link.Connecting
+    val canReturn = client.hosts.routes.isNotEmpty()
+    fun cancel() {
+        client.forget()
+        if (canReturn) client.hosts.drop(client)
+    }
+    BackHandler(canReturn || busy) { cancel() }
     val permit =
         rememberLauncherForActivityResult(RequestPermission()) {
             pending?.let(client::pair)
@@ -116,7 +123,7 @@ fun Setup(client: Client) {
             }
             Spacer(Modifier.height(24.dp))
             LinearProgressIndicator(Modifier.fillMaxWidth())
-            TextButton(onClick = client::forget) { Text("Cancel") }
+            TextButton(onClick = ::cancel) { Text("Cancel") }
         } else {
             Text(
                 "Open Linked devices in the QiYan Web UI and choose Link a phone.",
@@ -167,6 +174,10 @@ fun Setup(client: Client) {
             ) {
                 Text(if (manual) "Use the camera" else "Enter pairing code")
             }
+            if (canReturn)
+                TextButton(onClick = ::cancel, modifier = Modifier.fillMaxWidth()) {
+                    Text("Back to servers")
+                }
             Spacer(Modifier.height(22.dp))
             Text(
                 "Each phone has its own key. You can revoke access from the Web UI at any time.",

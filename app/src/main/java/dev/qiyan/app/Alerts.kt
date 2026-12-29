@@ -7,7 +7,6 @@ import android.net.Uri
 import android.os.Build
 import androidx.compose.runtime.*
 import androidx.core.content.edit
-import androidx.lifecycle.*
 import java.time.LocalTime
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -33,56 +32,16 @@ fun Context.canNotify() =
         checkSelfPermission(POST) == PackageManager.PERMISSION_GRANTED) &&
         getSystemService(NotificationManager::class.java).areNotificationsEnabled()
 
-private fun Context.alertPrefs() = getSharedPreferences("alerts", Context.MODE_PRIVATE)
-
-// The activity and the optional foreground service share one socket and one retry loop.
-class QiYanApp : Application(), ViewModelStoreOwner {
-    override fun onCreate() {
-        super.onCreate()
-        restoreCloud()
-    }
-
-    override val viewModelStore = ViewModelStore()
-    private var owners = 0
-    var current: Client? = null
-        private set
-
-    fun acquire(): Client {
-        owners++
-        return current
-            ?: ViewModelProvider(this, ViewModelProvider.AndroidViewModelFactory(this))[
-                    Client::class.java]
-                .also { current = it }
-    }
-
-    fun release() {
-        if (--owners == 0) {
-            current = null
-            viewModelStore.clear()
-            StatusWidget.render(this)
-        }
-    }
-}
-
-class Screen(app: Application) : AndroidViewModel(app) {
-    private val owner = app as QiYanApp
-    val client = owner.acquire()
-
-    override fun onCleared() {
-        owner.release()
-    }
-}
-
-class Alerts(private val app: Application) {
-    private val prefs = app.alertPrefs()
+class Alerts(private val app: QiYanApp, private val route: String) {
+    private val prefs = app.prefs("alerts", route)
     private val manager = app.getSystemService(NotificationManager::class.java)
-    var watching by mutableStateOf(prefs.getBoolean("watch", false))
-        private set
+    val watching
+        get() = app.watching
+
+    val locked
+        get() = app.locked
 
     var previews by mutableStateOf(prefs.getBoolean("previews", false))
-        private set
-
-    var locked by mutableStateOf(prefs.getBoolean("lock", false))
         private set
 
     var muted by mutableStateOf(prefs.getStringSet("muted", emptySet()).orEmpty().toSet())
@@ -103,7 +62,8 @@ class Alerts(private val app: Application) {
             prefs.edit { putString("cursor", value) }
         }
 
-    var service: Monitor? = null
+    val service
+        get() = app.monitor
 
     init {
         manager.createNotificationChannel(
@@ -118,22 +78,11 @@ class Alerts(private val app: Application) {
         )
     }
 
-    fun watch(value: Boolean) {
-        watching = value && app.canNotify() && Credentials(app).origin.isNotEmpty()
-        prefs.edit { putBoolean("watch", watching) }
-        val intent = Intent(app, Monitor::class.java)
-        if (watching) {
-            try {
-                app.startForegroundService(intent)
-            } catch (_: RuntimeException) {
-                watch(false)
-            }
-        } else app.stopService(intent)
-    }
+    fun watch(value: Boolean) = app.watch(value)
 
     private fun dismissDetails() {
         manager.activeNotifications
-            .filter { it.id == ALERT_ID || it.id == CLOUD_ID }
+            .filter { it.tag?.startsWith("$route/") == true }
             .forEach { manager.cancel(it.tag, it.id) }
     }
 
@@ -142,24 +91,23 @@ class Alerts(private val app: Application) {
         prefs.edit { putBoolean("previews", value) }
         if (!value) {
             dismissDetails()
-            val vault = Credentials(app)
+            val vault = Credentials(app, route)
             vault.identity()?.let { vault.delete(it.alertAlias()) }
         }
     }
 
-    fun lock(value: Boolean) {
-        locked = value
-        prefs.edit { putBoolean("lock", value) }
+    fun lock(value: Boolean) = app.lock(value)
+
+    fun privacyChanged(value: Boolean) {
         if (value) dismissDetails()
-        service?.refresh()
     }
 
     fun mute(key: String, value: Boolean) {
         muted = if (value) muted + key else muted - key
         prefs.edit { putStringSet("muted", muted) }
         if (value) {
-            manager.cancel(key, ALERT_ID)
-            manager.cancel(key, CLOUD_ID)
+            manager.cancel("$route/$key", ALERT_ID)
+            manager.cancel("$route/$key", CLOUD_ID)
         }
         service?.refresh()
     }
@@ -176,11 +124,9 @@ class Alerts(private val app: Application) {
     }
 
     fun reset() {
-        watch(false)
-        manager.cancelAll()
+        dismissDetails()
         prefs.edit { clear() }
         previews = false
-        locked = false
         muted = emptySet()
         quiet = false
         start = 1320
@@ -200,6 +146,7 @@ class Alerts(private val app: Application) {
                     Uri.Builder()
                         .scheme("qiyan")
                         .authority(verb)
+                        .appendPath(route)
                         .appendPath(prefs.getString("epoch", ""))
                         .appendPath(session.key)
                         .appendPath(session.mapping)
@@ -223,10 +170,16 @@ class Alerts(private val app: Application) {
     }
 
     fun live(client: Client): Notification {
-        val active = client.sessions.filter { it.status == "working" && it.key !in muted }
+        val linked = app.clients.filter { it.route in app.routes }
+        val active = linked.flatMap { c ->
+            c.sessions.filter { it.status == "working" && it.key !in c.alerts.muted }
+        }
+        val multi = linked.size > 1
         val single = active.singleOrNull()
         val label =
             when {
+                multi && !locked ->
+                    "${linked.count{it.online}} of ${linked.size} online · ${active.size} working"
                 !client.online -> "Reconnecting…"
                 active.isEmpty() -> "Watching for updates"
                 locked -> "Tasks in progress"
@@ -234,7 +187,7 @@ class Alerts(private val app: Application) {
                 else -> "${active.size} conversations working"
             }
         val intent = Intent(app, Monitor::class.java).setAction("pause")
-        return base(app, LIVE, "QiYan", label, single?.key)
+        return base(app, LIVE, "QiYan", label, if (multi) null else single?.key, route)
             .apply {
                 setOnlyAlertOnce(true)
                 setOngoing(true)
@@ -243,6 +196,7 @@ class Alerts(private val app: Application) {
                     setProgress(0, 0, true)
                     if (
                         !locked &&
+                            !multi &&
                             !client.readOnly &&
                             single != null &&
                             single.turn.isNotBlank() &&
@@ -267,7 +221,7 @@ class Alerts(private val app: Application) {
         if (id.isNotBlank()) {
             if (id == cursor) return
             cursor = id
-            if (!markFirst(app, id)) return
+            if (!markFirst(app, id, route)) return
         }
         val key = e.getJSONObject("conversation").key()
         val s = sessions.find { it.key == key } ?: return
@@ -279,30 +233,40 @@ class Alerts(private val app: Application) {
             return
         val message = alertStatus(e.optString("kind")) ?: return
         val hidden = locked || app.getSystemService(KeyguardManager::class.java).isDeviceLocked
-        val title = if (hidden) "QiYan" else s.title
+        val title = if (hidden) "QiYan" else app.serverTitle(route, s.title)
         val reply = if (!hidden && previews) e.optString("preview") else ""
         val n =
-            base(app, CHANNEL, title, message, key)
+            base(app, CHANNEL, title, message, key, route)
                 .details(app, title, message, reply)
                 .apply {
                     setAutoCancel(true)
                     setCategory(Notification.CATEGORY_MESSAGE)
                     if (
                         !locked &&
-                            !Credentials(app).readOnly &&
+                            !Credentials(app, route).readOnly &&
                             id.isNotEmpty() &&
                             Build.VERSION.SDK_INT >= 31
                     )
                         addAction(action(s, REPLY))
                 }
                 .build()
-        manager.notify(key, ALERT_ID, n)
+        manager.notify("$route/$key", ALERT_ID, n)
     }
 }
 
-fun openChat(context: Context, key: String?): PendingIntent {
+fun openChat(context: Context, key: String?, route: String? = null): PendingIntent {
     val intent = Intent(context, MainActivity::class.java)
-    if (key != null) intent.putExtra("conversation", key).setData(Uri.fromParts("qiyan", key, null))
+    if (route != null) {
+        intent.putExtra("server", route)
+        intent.data =
+            Uri.Builder()
+                .scheme("qiyan")
+                .authority("open")
+                .appendPath(route)
+                .appendPath(key.orEmpty())
+                .build()
+    }
+    if (key != null) intent.putExtra("conversation", key)
     return PendingIntent.getActivity(
         context,
         0,
@@ -311,35 +275,49 @@ fun openChat(context: Context, key: String?): PendingIntent {
     )
 }
 
-private fun base(c: Context, channel: String, title: String, text: String, key: String?) =
+private fun base(
+    c: Context,
+    channel: String,
+    title: String,
+    text: String,
+    key: String?,
+    route: String,
+) =
     Notification.Builder(c, channel)
         .setSmallIcon(R.drawable.ic_notify)
         .setContentTitle(title)
         .setContentText(text)
-        .setColor(0xff245791.toInt())
+        .setColor(swatches[c.hosts.tint(route)].toInt())
         .setVisibility(Notification.VISIBILITY_PRIVATE)
-        .setContentIntent(openChat(c, key))
+        .setContentIntent(openChat(c, key, route))
 
 class Monitor : Service() {
-    private lateinit var client: Client
+    private val owner
+        get() = application as QiYanApp
+
+    private val client
+        get() =
+            owner.current?.takeIf { it.route in owner.routes }
+                ?: owner.clients.first { it.route in owner.routes }
 
     override fun onBind(intent: Intent?) = null
 
     override fun onCreate() {
         super.onCreate()
-        client = (application as QiYanApp).acquire()
-        client.alerts.service = this
+        owner.acquire()
+        owner.monitor = this
+        if (owner.routes.isEmpty()) {
+            stopSelf()
+            return
+        }
         startForeground(SERVICE_ID, client.alerts.live(client))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (
-            intent?.action == "pause" ||
-                !client.alerts.watching ||
-                !canNotify() ||
-                Credentials(this).origin.isEmpty()
+            intent?.action == "pause" || !owner.watching || !canNotify() || owner.routes.isEmpty()
         ) {
-            client.alerts.watch(false)
+            owner.watch(false)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -347,14 +325,15 @@ class Monitor : Service() {
     }
 
     fun refresh() {
+        if (owner.routes.isEmpty()) return
         if (canNotify())
             getSystemService(NotificationManager::class.java)
                 .notify(SERVICE_ID, client.alerts.live(client))
-        else client.alerts.watch(false)
+        else owner.watch(false)
     }
 
     override fun onDestroy() {
-        client.alerts.service = null
+        owner.monitor = null
         (application as QiYanApp).release()
         super.onDestroy()
     }
@@ -362,12 +341,14 @@ class Monitor : Service() {
 
 class QuickAction : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val prefs = context.alertPrefs()
-        val parts = intent.data?.pathSegments ?: return
+        val pathParts = intent.data?.pathSegments ?: return
+        val route = pathParts.firstOrNull()?.takeIf { it in context.hosts.routes } ?: return
+        val parts = pathParts.drop(1)
+        val prefs = context.prefs("alerts", route)
         if (
             parts.size != 4 ||
                 parts[0] != prefs.getString("epoch", null) ||
-                prefs.getBoolean("lock", false) ||
+                context.hosts.locked ||
                 context.getSystemService(KeyguardManager::class.java).isDeviceLocked
         )
             return
@@ -397,21 +378,18 @@ class QuickAction : BroadcastReceiver() {
                 else -> return
             }
         val manager = context.getSystemService(NotificationManager::class.java)
-        if (path == "messages") manager.cancel(key, ALERT_ID)
+        if (path == "messages") manager.cancel("$route/$key", ALERT_ID)
         val pending = goAsync()
         thread {
             try {
                 val ok = runCatching {
-                    val vault = Credentials(context)
+                    val vault = Credentials(context, route)
                     val identity = vault.identity() ?: return@thread
                     val origin = identity.origin
                     val token =
                         vault.grant(http, identity)?.takeUnless { it.readOnly }?.token
                             ?: return@thread
-                    if (
-                        parts[0] != prefs.getString("epoch", null) ||
-                            prefs.getBoolean("lock", false)
-                    )
+                    if (parts[0] != prefs.getString("epoch", null) || context.hosts.locked)
                         return@thread
                     val request =
                         Request.Builder()
@@ -426,7 +404,7 @@ class QuickAction : BroadcastReceiver() {
                     .getOrDefault(false)
                 if (!ok && parts[0] == prefs.getString("epoch", null) && context.canNotify())
                     manager.notify(
-                        key,
+                        "$route/$key",
                         ALERT_ID,
                         base(
                                 context,
@@ -434,6 +412,7 @@ class QuickAction : BroadcastReceiver() {
                                 "QiYan",
                                 "Action unconfirmed · Check conversation",
                                 key,
+                                route,
                             )
                             .setAutoCancel(true)
                             .build(),

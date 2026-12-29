@@ -114,8 +114,7 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
         enableEdgeToEdge()
         gated = client.alerts.locked
-        if (savedInstanceState == null)
-            intent.getStringExtra("conversation")?.let(client::openFromNotification)
+        if (savedInstanceState == null) (application as QiYanApp).open(intent)
         setContent {
             val palette =
                 if (isSystemInDarkTheme())
@@ -147,53 +146,47 @@ class MainActivity : ComponentActivity() {
                             Modifier.safeDrawingPadding().imePadding(),
                             contentAlignment = Alignment.TopCenter,
                         ) {
-                            Column(Modifier.widthIn(max = 720.dp).fillMaxSize()) {
-                                if (gated && client.alerts.locked) {
-                                    Column(
-                                        Modifier.fillMaxSize(),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.Center,
-                                    ) {
-                                        Logo(70)
-                                        Spacer(Modifier.height(22.dp))
-                                        Button(onClick = { unlock() }) { Text("Unlock QiYan") }
-                                        TextButton(
-                                            onClick = {
-                                                client.forget()
-                                                gated = false
-                                            }
+                            val client = screen.client
+                            key(client.route) {
+                                Column(Modifier.widthIn(max = 720.dp).fillMaxSize()) {
+                                    if (gated && client.alerts.locked) {
+                                        Column(
+                                            Modifier.fillMaxSize(),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.Center,
                                         ) {
-                                            Text("Disconnect")
+                                            Logo(70)
+                                            Spacer(Modifier.height(22.dp))
+                                            Button(onClick = { unlock() }) { Text("Unlock QiYan") }
                                         }
-                                    }
-                                } else if (
-                                    client.link == Link.Setup || client.link == Link.Connecting
-                                )
-                                    Setup(client)
-                                else {
-                                    client.error?.let { message ->
-                                        Row(
-                                            Modifier.fillMaxWidth()
-                                                .background(colors.errorContainer)
-                                                .padding(start = 16.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Text(
-                                                message,
-                                                Modifier.weight(1f),
-                                                color = colors.onErrorContainer,
-                                            )
-                                            TextButton(onClick = { client.error = null }) {
-                                                Text("Dismiss")
+                                    } else if (client.route !in client.hosts.routes) Setup(client)
+                                    else {
+                                        if (client.hosts.naming === client)
+                                            NameServer(client, true) { client.hosts.naming = null }
+                                        client.error?.let { message ->
+                                            Row(
+                                                Modifier.fillMaxWidth()
+                                                    .background(colors.errorContainer)
+                                                    .padding(start = 16.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    message,
+                                                    Modifier.weight(1f),
+                                                    color = colors.onErrorContainer,
+                                                )
+                                                TextButton(onClick = { client.error = null }) {
+                                                    Text("Dismiss")
+                                                }
                                             }
                                         }
+                                        val active = client.selected
+                                        if (active == null) Conversations(client)
+                                        else
+                                            key(active.key, active.mapping) {
+                                                SlideIn { Chat(client, active) }
+                                            }
                                     }
-                                    val active = client.selected
-                                    if (active == null) Conversations(client)
-                                    else
-                                        key(active.key, active.mapping) {
-                                            SlideIn { Chat(client, active) }
-                                        }
                                 }
                             }
                         }
@@ -205,7 +198,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.getStringExtra("conversation")?.let(client::openFromNotification)
+        (application as QiYanApp).open(intent)
     }
 }
 
@@ -254,8 +247,10 @@ private fun Conversations(client: Client) {
                 Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Box(Modifier.weight(1f)) { ServerPicker(client) }
+                Spacer(Modifier.width(10.dp))
                 Status(if (client.online) "online" else "reconnecting")
-                Spacer(Modifier.weight(1f))
+                Spacer(Modifier.width(4.dp))
                 IconButton(
                     onClick = {
                         search = !search
@@ -270,7 +265,7 @@ private fun Conversations(client: Client) {
             }
             Text(
                 "Conversations",
-                Modifier.padding(start = 20.dp, bottom = 18.dp),
+                Modifier.padding(start = 20.dp, top = 8.dp, bottom = 18.dp),
                 fontSize = 31.sp,
                 letterSpacing = (-.9).sp,
                 fontWeight = FontWeight.Bold,
@@ -593,7 +588,7 @@ private fun Chat(client: Client, s: Session) {
                 Text(
                     if (!client.online) "Reconnecting…"
                     else
-                        listOf(s.status, s.model.ifBlank { s.provider }, s.effort)
+                        listOf(client.name, s.status, s.model.ifBlank { s.provider }, s.effort)
                             .filter { it.isNotEmpty() }
                             .joinToString(" · "),
                     color = muted,
