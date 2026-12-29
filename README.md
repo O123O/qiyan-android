@@ -14,7 +14,7 @@ The same APK works with every compatible QiYan server. You can pair without a Go
 
 ## Install
 
-[Download the signed APK and its checksum](https://github.com/O123O/qiyan-android/releases/tag/v0.7.1). Verify the download with `sha256sum -c QiYan-0.7.1.apk.sha256` from the directory containing both files. To verify the signing certificate, run `apksigner verify --print-certs QiYan-0.7.1.apk` and compare its SHA-256 fingerprint with the release notes.
+[Download the signed APK and its checksum](https://github.com/O123O/qiyan-android/releases/tag/v0.7.2). Verify the download with `sha256sum -c QiYan-0.7.2.apk.sha256` from the directory containing both files. To verify the signing certificate, run `apksigner verify --print-certs QiYan-0.7.2.apk` and compare its SHA-256 fingerprint with the release notes.
 
 **Switching from a locally signed preview** requires uninstalling it first. That clears local settings and pairings. Confirm you can open each server's Web UI, revoke the old pairing and pair again after installation. Keep using the same signing key for future in-place updates.
 
