@@ -45,6 +45,28 @@ class QiYanApp : Application() {
     var watching by mutableStateOf(false)
         private set
 
+    private var foreground = false
+    private var lastInput = 0L
+
+    fun visible(client: Client) = foreground && current === client
+
+    fun viewing(route: String, key: String): Boolean {
+        val active = current ?: return false
+        return foreground && active.route == route && active.selected?.key == key
+    }
+
+    fun foreground(value: Boolean) {
+        foreground = value
+        current?.presence(value)
+    }
+
+    fun interact() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!foreground || now - lastInput < 1000) return
+        lastInput = now
+        current?.presence(true)
+    }
+
     var monitor: Monitor? = null
     var naming by mutableStateOf<Client?>(null)
     private var owners = 0
@@ -102,7 +124,12 @@ class QiYanApp : Application() {
 
     fun activate(client: Client) {
         if (client !in clients) return
+        val previous = current
         current = client
+        if (previous !== client) {
+            previous?.presence()
+            client.presence(foreground)
+        }
         if (client.route in routes) index.edit { putString("active", client.route) }
         monitor?.refresh()
         StatusWidget.render(this)

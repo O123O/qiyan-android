@@ -174,7 +174,8 @@ class PushService : FirebaseMessagingService() {
         registrationWorker.execute {
             val actual = runCatching {
                 Tasks.await(FirebaseInstallations.getInstance().id, 30, TimeUnit.SECONDS)
-            }.getOrNull()
+            }
+                .getOrNull()
             if (actual == installationId)
                 android.os.Handler(mainLooper).post {
                     for ((route, attempt) in attempts) registered(
@@ -228,7 +229,15 @@ fun showCloudAlert(
     manager.createNotificationChannel(
         NotificationChannel(CHANNEL, "Conversation updates", NotificationManager.IMPORTANCE_DEFAULT)
     )
+    val delivery = settings.getString("delivery", null)
+    if (delivery == Delivery.Off.wire) return
     val detail = data["box"]?.let { identity.preview(event, it) }
+    if (
+        detail != null &&
+            delivery != Delivery.Always.wire &&
+            context.hosts.viewing(route, detail.key)
+    )
+        return
     if (detail != null && settings.getStringSet("muted", emptySet())?.contains(detail.key) == true)
         return
     val visible =

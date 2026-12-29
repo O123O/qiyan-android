@@ -67,7 +67,17 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (client.alerts.watching && client.alerts.service == null) client.alerts.watch(true)
-        if (gated) unlock()
+        if (gated) unlock() else client.hosts.foreground(true)
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        client.hosts.interact()
+    }
+
+    override fun onPause() {
+        client.hosts.foreground(false)
+        super.onPause()
     }
 
     override fun onStop() {
@@ -100,6 +110,12 @@ class MainActivity : ComponentActivity() {
                     ) {
                         prompt = null
                         gated = false
+                        if (
+                            lifecycle.currentState.isAtLeast(
+                                androidx.lifecycle.Lifecycle.State.RESUMED
+                            )
+                        )
+                            client.hosts.foreground(true)
                     }
 
                     override fun onAuthenticationError(code: Int, message: CharSequence) {

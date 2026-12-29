@@ -149,6 +149,7 @@ class Client(private val app: QiYanApp, val route: String) {
 
     private fun authenticated(identity: Identity, grant: Grant) {
         vault.save(identity, grant)
+        if (route !in app.routes && app.visible(this)) pendingInteraction = true
         app.linked(this)
         readOnly = grant.readOnly
         pushAvailable = grant.pushAvailable
@@ -161,6 +162,8 @@ class Client(private val app: QiYanApp, val route: String) {
         authentication?.cancel()
         reconnect?.cancel()
         handshake?.cancel()
+        heartbeat?.cancel()
+        heartbeat = null
         socket?.cancel()
         socket = null
     }
@@ -228,7 +231,39 @@ class Client(private val app: QiYanApp, val route: String) {
         }
     }
 
+    var supportsPresence by mutableStateOf(false)
+        private set
+
+    private var heartbeat: Job? = null
+    private var pendingInteraction = false
+
+    fun presence(interacted: Boolean = false) {
+        val visible = app.visible(this)
+        if (!visible) pendingInteraction = false else if (interacted) pendingInteraction = true
+        if (!supportsPresence || !online) return
+        val state =
+            when {
+                !visible -> "idle"
+                pendingInteraction -> "active"
+                else -> "heartbeat"
+            }
+        val msg = JSONObject().put("type", "presence").put("state", state)
+        if (visible) msg.put("conversation", selected?.conversation())
+        if (socket?.send(msg.toString()) == true) pendingInteraction = false
+        if (!visible) {
+            heartbeat?.cancel()
+            heartbeat = null
+        } else if (heartbeat?.isActive != true)
+            heartbeat = clientScope.launch {
+                while (isActive) {
+                    delay(15000)
+                    presence()
+                }
+            }
+    }
+
     private fun openSocket() {
+        val delivery = JSONObject().put("mode", alerts.delivery.wire).put("urgent", alerts.urgent)
         val cursor = alerts.cursor
         val previews = alerts.previews && !alerts.locked
         socket =
@@ -241,6 +276,7 @@ class Client(private val app: QiYanApp, val route: String) {
                                 .put("type", "hello")
                                 .put("protocol", 1)
                                 .put("alertsAfter", cursor)
+                                .put("delivery", delivery)
                                 .put("previews", previews)
                                 .toString()
                         )
@@ -315,7 +351,10 @@ class Client(private val app: QiYanApp, val route: String) {
         trace = null
         error = null
         rows = emptyList()
-        if (online) subscribe()
+        if (online) {
+            subscribe()
+            presence()
+        }
     }
 
     private fun subscribe() {
@@ -341,6 +380,7 @@ class Client(private val app: QiYanApp, val route: String) {
                     reject("This server does not support protocol v1.")
                     return
                 }
+                supportsPresence = e.optBoolean("presence")
                 alerts.connected()
                 if (pushAvailable && (push.enabled || push.needsRemoval())) syncPush()
                 alerts.cursor = e.optString("alertCursor")
@@ -353,6 +393,7 @@ class Client(private val app: QiYanApp, val route: String) {
             }
             "conversations" -> {
                 handshake?.cancel()
+                val justConnected = !online
                 link = Link.Online
                 val next = e.getJSONArray("conversations").sessions()
                 val mappings = next.associate { it.key to it.mapping }
@@ -368,6 +409,7 @@ class Client(private val app: QiYanApp, val route: String) {
                     selected = fresh
                     if (fresh != null && requested != fresh.key) subscribe()
                 }
+                if (justConnected) presence()
             }
             "activity" -> {
                 val key = e.getJSONObject("conversation").key()

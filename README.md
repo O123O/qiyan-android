@@ -32,7 +32,18 @@ For simultaneous Google push, update all servers to support notification routing
 
 ## Notifications and privacy
 
-Open the sliders on Conversations and choose **Enable notifications**. Task completion, failure and permission denials appear in Android notifications. Tap an alert to open its chat. QiYan currently auto-declines blocked permissions, so there is no pending approval to accept.
+Open the sliders on Conversations and choose **Enable notifications**. With the updated server, a final answer triggers one alert after five idle seconds. More work restarts the wait. Progress messages, tool calls and manual stops stay silent. Failures and permission denials can alert immediately. Tap an alert to open its chat. QiYan currently auto-declines blocked permissions, so there is no pending approval to accept.
+
+In **Connection settings → Delivery**, choose a policy for this server.
+
+| Mode | When your phone alerts |
+| --- | --- |
+| Automatic (default) | While away from the Web UI or after returning to your phone. The chat you're reading stays quiet. |
+| Always | Even when you're working in the browser or reading that chat. |
+| Phone session only | After you use this server on the phone, until you interact with the Web UI or the server restarts. |
+| Off | No conversation alerts from this server. |
+
+The Web UI goes idle when hidden, unfocused or unused for two minutes. You can let failures and permission blocks through while using the Web UI. Quiet hours and mutes still apply. Update the server and reload the Web UI to enable these features. Changing delivery preferences syncs on connection.
 
 - **Google push alerts** lets a disconnected phone receive a generic notification without a persistent connection. Google receives the installation ID, a random ID for this pairing, a random event ID and delivery metadata. Servers sharing a Firebase Android app can recognize the same installation ID. Open QiYan to reconnect over your private network.
 - **Rich notifications** adds the worker name, status and up to 160 characters of the last completed reply, including an ellipsis for long replies. Tap a detailed notification to open that conversation. The switch works with live alerts and Google push. Push details are encrypted for your phone before they go to Google. Enable this only if you are comfortable showing excerpts in Android notifications. Other apps with notification access can read displayed content. The app hides previews when the device is locked at delivery or **Require unlock** is enabled.
