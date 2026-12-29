@@ -1,0 +1,190 @@
+package dev.qiyan.app
+
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+
+fun serverOrigin(input: String): String? {
+    val url = input.trim().toHttpUrlOrNull() ?: return null
+    if (
+        url.username.isNotEmpty() ||
+            url.password.isNotEmpty() ||
+            url.encodedPath != "/" ||
+            url.query != null ||
+            url.fragment != null
+    )
+        return null
+    return url.toString().removeSuffix("/")
+}
+
+data class Session(
+    val key: String,
+    val title: String,
+    val mapping: String,
+    val status: String,
+    val provider: String,
+    val host: String,
+    val project: String,
+    val model: String,
+    val effort: String,
+    val goal: String,
+    val goalStatus: String,
+    val activityAt: Long,
+    val turn: String = "",
+) {
+    val worker
+        get() = key.startsWith("worker:")
+
+    fun conversation(): JSONObject =
+        if (worker) JSONObject().put("kind", "worker").put("nickname", key.substringAfter(':'))
+        else JSONObject().put("kind", "qiyan")
+}
+
+fun JSONObject.key(): String =
+    when (optString("kind")) {
+        "qiyan" -> "qiyan"
+        "worker" -> "worker:" + getString("nickname")
+        else -> ""
+    }
+
+fun JSONArray.sessions() =
+    (0 until length()).mapNotNull {
+        val o = getJSONObject(it)
+        val key = o.getJSONObject("conversation").key()
+        if (key.isEmpty()) return@mapNotNull null
+        val goal = o.optJSONObject("goal")
+        Session(
+            key,
+            o.getString("title"),
+            o.getString("mappingId"),
+            o.optString("status"),
+            o.optString("provider"),
+            o.optString("host"),
+            o.optString("projectDir"),
+            o.optString("model"),
+            o.optString("effort"),
+            goal?.optString("objective").orEmpty(),
+            goal?.optString("status").orEmpty(),
+            o.optLong("lastActivityAt"),
+            o.optString("activeTurnId"),
+        )
+    }
+
+fun JSONObject.traceText(): String {
+    val entries = getJSONArray("entries")
+    return (0 until entries.length()).joinToString("\n\n") {
+        entries.getJSONObject(it).getString("text")
+    }
+}
+
+data class Row(
+    val id: String,
+    val order: String,
+    val body: String,
+    val role: String,
+    val state: String,
+    val turn: String,
+    val author: String,
+    val at: Long,
+    val status: String,
+) {
+    constructor(
+        o: JSONObject
+    ) : this(
+        o.getString("id"),
+        o.getString("order"),
+        o.getString("body"),
+        o.getString("role"),
+        o.optString("state"),
+        o.optString("turnId"),
+        o.optString("author"),
+        o.optLong("at"),
+        o.optString("turnStatus"),
+    )
+}
+
+private fun JSONObject.cursor() =
+    if (optBoolean("hasOlder") && !isNull("olderCursor")) getString("olderCursor") else null
+
+// A reset can span many frames. Keep the previous view intact until reset-end.
+class Timeline {
+    private val data = mutableMapOf<String, Row>()
+    private val paged = mutableSetOf<String>()
+    private var reset: MutableMap<String, Row>? = null
+    private var from: String? = null
+    private var nextCursor: String? = null
+    var cursor: String? = null
+        private set
+
+    var state = ""
+        private set
+
+    var seq = 0L
+        private set
+
+    val resetting
+        get() = reset != null
+
+    fun rows() = data.values.sortedBy { it.order }
+
+    fun older(page: JSONObject) {
+        val items = page.getJSONArray("rows")
+        for (index in 0 until items.length()) {
+            val row = Row(items.getJSONObject(index))
+            if (data.putIfAbsent(row.id, row) == null) paged.add(row.id)
+        }
+        cursor = page.cursor()
+    }
+
+    fun apply(event: JSONObject): Boolean {
+        val type = event.getString("type")
+        if (type == "state") {
+            val tasks = event.optJSONObject("tasks")
+            state =
+                listOfNotNull(
+                        event.optJSONObject("activity")?.optString("text"),
+                        tasks?.let {
+                            "${it.optInt("background")} tasks · ${it.optInt("subagents")} subagents"
+                        },
+                        event.optJSONObject("schedule")?.let { "${it.optInt("count")} scheduled" },
+                    )
+                    .joinToString(" · ")
+            return true
+        }
+        if (!event.has("seq")) return true
+        val number = event.getLong("seq")
+        // A new reset establishes the baseline after a replay buffer overflow.
+        if (type != "reset-begin" && number != seq + 1) return false
+        val target = reset ?: data
+        val id = event.optString("id")
+        when (type) {
+            "reset-begin" -> {
+                reset = mutableMapOf()
+                from = if (event.isNull("from")) null else event.getString("from")
+                nextCursor = event.cursor()
+            }
+            "reset-end" -> {
+                val replacement = reset ?: return false
+                val lower = from
+                if (lower == null) {
+                    data.clear()
+                    paged.clear()
+                } else data.entries.removeAll { it.key !in paged && it.value.order >= lower }
+                data.putAll(replacement)
+                if (paged.isEmpty()) cursor = nextCursor
+                reset = null
+            }
+            "upsert" -> Row(event.getJSONObject("row")).let { target[it.id] = it }
+            "append" ->
+                target[id]?.let { target[id] = it.copy(body = it.body + event.getString("text")) }
+                    ?: return false
+            "reorder" -> target[id]?.let { target[id] = it.copy(order = event.getString("order")) }
+            "remove" -> {
+                target.remove(id)
+                paged.remove(id)
+            }
+        }
+        seq = number
+        return true
+    }
+}

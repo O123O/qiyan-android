@@ -1,0 +1,488 @@
+package dev.qiyan.app
+
+import android.app.*
+import android.net.Uri
+import androidx.compose.runtime.*
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.*
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+
+enum class Link {
+    Setup,
+    Connecting,
+    Online,
+    Retrying,
+}
+
+class Client(private val app: Application) : AndroidViewModel(app) {
+    val alerts = Alerts(app)
+    private val vault = Credentials(app)
+    private val http =
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .pingInterval(20, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .build()
+    private var socket: WebSocket? = null
+    private var reconnect: Job? = null
+    private var rendering: Job? = null
+    private var handshake: Job? = null
+    private var backoff = 1L
+    private var token = ""
+    private var generation = 0
+    private var subscription = ""
+    private var timeline = Timeline()
+    private var requested = ""
+    private val drafts = mutableStateMapOf<String, String>()
+    private var pendingOpen: String? = null
+
+    var server by mutableStateOf(vault.origin)
+        private set
+
+    var link by mutableStateOf(Link.Setup)
+        private set
+
+    var sessions by mutableStateOf(emptyList<Session>())
+        private set
+
+    var selected by mutableStateOf<Session?>(null)
+        private set
+
+    var rows by mutableStateOf(emptyList<Row>())
+        private set
+
+    var history by mutableStateOf(false)
+        private set
+
+    var loading by mutableStateOf(false)
+        private set
+
+    var uploading by mutableStateOf(false)
+        private set
+
+    var sending by mutableStateOf(false)
+        private set
+
+    var status by mutableStateOf("")
+        private set
+
+    var error by mutableStateOf<String?>(null)
+    var trace by mutableStateOf<String?>(null)
+    var draft: String
+        get() = drafts[selected?.key].orEmpty()
+        set(value) {
+            selected?.let { drafts[it.key] = value }
+        }
+
+    val online
+        get() = link == Link.Online
+
+    init {
+        val saved = runCatching { vault.load() }.getOrNull()
+        if (saved != null) {
+            token = saved
+            connect()
+        }
+    }
+
+    fun login(address: String, secret: String) {
+        val origin = serverOrigin(address)
+        if (origin == null || !secret.trim().matches(Regex("[!-~]+"))) {
+            error = "Enter a server address and the web access token."
+            return
+        }
+        server = origin
+        token = secret.trim()
+        error = null
+        connect()
+    }
+
+    private fun close() {
+        reconnect?.cancel()
+        handshake?.cancel()
+        socket?.cancel()
+        socket = null
+    }
+
+    fun forget() {
+        close()
+        generation++
+        http.dispatcher.cancelAll()
+        vault.clear()
+        alerts.reset()
+        sessions = emptyList()
+        sending = false
+        uploading = false
+        drafts.clear()
+        token = ""
+        requested = ""
+        pendingOpen = null
+        error = null
+        select(null)
+        link = Link.Setup
+        StatusWidget.render(app)
+    }
+
+    private fun request(path: String) =
+        Request.Builder().url(server + path).header("Authorization", "Bearer $token")
+
+    fun connect() {
+        close()
+        link = if (sessions.isEmpty()) Link.Connecting else Link.Retrying
+        alerts.service?.refresh()
+        StatusWidget.render(app)
+        val cursor = alerts.cursor
+        socket =
+            http.newWebSocket(
+                request("/ws").build(),
+                object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        webSocket.send(
+                            JSONObject()
+                                .put("type", "hello")
+                                .put("protocol", 1)
+                                .put("alertsAfter", cursor)
+                                .toString()
+                        )
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        // OkHttp invokes this in frame order, off the UI thread.
+                        val frame = runCatching { JSONObject(text) }.getOrNull()
+                        viewModelScope.launch {
+                            if (webSocket !== socket) return@launch
+                            try {
+                                receive(requireNotNull(frame))
+                            } catch (_: Exception) {
+                                reject("The server returned an invalid v1 message.")
+                            }
+                        }
+                    }
+
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(code, null)
+                        failed(webSocket, false)
+                    }
+
+                    override fun onFailure(
+                        webSocket: WebSocket,
+                        t: Throwable,
+                        response: Response?,
+                    ) {
+                        failed(webSocket, response?.code == 401)
+                    }
+                },
+            )
+        handshake = viewModelScope.launch {
+            delay(15000)
+            socket?.let { failed(it, false) }
+        }
+    }
+
+    private fun reject(message: String) {
+        forget()
+        error = message
+    }
+
+    private fun failed(ws: WebSocket, unauthorized: Boolean) {
+        viewModelScope.launch {
+            if (ws !== socket) return@launch
+            if (unauthorized) {
+                reject("Access denied. Check the web token.")
+                return@launch
+            }
+            close()
+            if (sessions.isEmpty() && vault.origin.isEmpty()) {
+                reject(
+                    "Cannot reach QiYan. Check the server address, VPN and local network access."
+                )
+                return@launch
+            }
+            link = Link.Retrying
+            alerts.service?.refresh()
+            StatusWidget.render(app)
+            reconnect = viewModelScope.launch {
+                delay(backoff * 1000)
+                backoff = (backoff * 2).coerceAtMost(30)
+                connect()
+            }
+        }
+    }
+
+    fun openFromNotification(key: String) {
+        pendingOpen = key
+        sessions.firstOrNull { it.key == key }?.let { select(it) }
+    }
+
+    fun select(session: Session?) {
+        pendingOpen = null
+        selected = session
+        rendering?.cancel()
+        timeline = Timeline()
+        subscription = ""
+        loading = session != null
+        history = false
+        status = ""
+        trace = null
+        error = null
+        rows = emptyList()
+        if (online) subscribe()
+    }
+
+    private fun subscribe() {
+        val session = selected
+        requested = session?.key.orEmpty()
+        if (session == null) {
+            socket?.send("""{"type":"unsubscribe"}""")
+            return
+        }
+        val cmd = JSONObject().put("type", "subscribe").put("conversation", session.conversation())
+        if (subscription.isNotEmpty())
+            cmd.put(
+                "resume",
+                JSONObject().put("subscriptionId", subscription).put("afterSeq", timeline.seq),
+            )
+        socket?.send(cmd.toString())
+    }
+
+    private fun receive(e: JSONObject) {
+        when (e.getString("type")) {
+            "welcome" -> {
+                if (e.getInt("protocol") != 1) {
+                    reject("This server does not support protocol v1.")
+                    return
+                }
+                if (vault.origin != server) {
+                    runCatching { vault.save(server, token) }
+                        .onFailure { error = "Connected for this session only." }
+                }
+                alerts.connected()
+                alerts.cursor = e.optString("alertCursor")
+                requested = ""
+                backoff = 1
+            }
+            "sessions" -> {
+                reject("Update the QiYan server to client API v1.")
+                return
+            }
+            "conversations" -> {
+                handshake?.cancel()
+                link = Link.Online
+                val next = e.getJSONArray("conversations").sessions()
+                val mappings = next.associate { it.key to it.mapping }
+                for (previous in sessions) if (mappings[previous.key] != previous.mapping)
+                    drafts.remove(previous.key)
+                sessions = next
+                alerts.service?.refresh()
+                StatusWidget.render(app)
+                val active = selected
+                val fresh = sessions.firstOrNull { it.key == (pendingOpen ?: active?.key) }
+                if (active?.mapping != fresh?.mapping || pendingOpen != null) select(fresh)
+                else {
+                    selected = fresh
+                    if (fresh != null && requested != fresh.key) subscribe()
+                }
+            }
+            "activity" -> {
+                val key = e.getJSONObject("conversation").key()
+                sessions = sessions.map {
+                    if (it.key == key) it.copy(activityAt = e.getLong("at")) else it
+                }
+            }
+            "attention" -> alerts.receive(e, sessions)
+            "error" -> {
+                if (e.optString("code") == "protocol")
+                    reject("Incompatible server. Update QiYan to client API v1.")
+                else {
+                    loading = false
+                    error = e.optString("message", "Connection error")
+                }
+            }
+            "subscribed" -> {
+                if (e.getJSONObject("conversation").key() != selected?.key) return
+                val id = e.getString("subscriptionId")
+                if (id != subscription) {
+                    rendering?.cancel()
+                    timeline = Timeline()
+                    history = false
+                }
+                subscription = id
+            }
+            "ended" ->
+                if (e.optString("subscriptionId") == subscription) {
+                    subscription = ""
+                    requested = ""
+                    timeline = Timeline()
+                    rows = emptyList()
+                    loading = true
+                }
+            else -> {
+                if (subscription.isEmpty() || e.optString("subscriptionId") != subscription) return
+                if (!timeline.apply(e)) {
+                    subscription = ""
+                    connect()
+                    return
+                }
+                status = timeline.state
+                if (!timeline.resetting && e.has("seq")) {
+                    if (e.getString("type") == "reset-end") loading = false
+                    renderSoon()
+                }
+            }
+        }
+    }
+
+    // Coalesce a burst of deltas into one display update. Protocol sequence
+    // accounting is synchronous even when the display skips intermediate frames.
+    private fun renderSoon() {
+        if (rendering?.isActive == true) return
+        rendering = viewModelScope.launch {
+            delay(16)
+            if (!timeline.resetting) {
+                history = timeline.cursor != null
+                rows = timeline.rows()
+            }
+        }
+    }
+
+    fun refresh() {
+        if (!online) {
+            connect()
+            return
+        }
+        if (subscription.isBlank()) subscribe() else socket?.send("""{"type":"refresh"}""")
+        loading = true
+        error = null
+    }
+
+    private fun action(path: String, body: JSONObject? = null, done: (JSONObject?) -> Unit) {
+        val current = generation
+        val req =
+            request(path)
+                .apply {
+                    if (body != null)
+                        post(body.toString().toRequestBody("application/json".toMediaType()))
+                }
+                .build()
+        viewModelScope.launch {
+            val result =
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        http.newCall(req).execute().use {
+                            if (it.code == 401) return@use JSONObject().put("unauthorized", true)
+                            JSONObject(it.body!!.string())
+                        }
+                    }
+                        .getOrNull()
+                }
+            if (generation != current) return@launch
+            if (result?.has("unauthorized") == true) {
+                reject("Access denied. Check the web token.")
+                return@launch
+            }
+            val failure = result?.optJSONObject("error")
+            if (failure?.optString("code") == "stale-cursor") refresh()
+            else if (failure != null) error = failure.optString("message")
+            else if (result == null) error = "No response. Check the conversation before retrying."
+            try {
+                done(if (failure == null) result else null)
+            } catch (_: org.json.JSONException) {
+                error = "Unexpected response from the server."
+            }
+        }
+    }
+
+    fun upload(session: Session, uri: Uri, name: String) {
+        if (uploading || !online || selected != session) return
+        val current = generation
+        val req = request("/api/upload?name=" + Uri.encode(name)).post(Attachment(app, uri)).build()
+        uploading = true
+        viewModelScope.launch {
+            val path =
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        http.newCall(req).execute().use {
+                            if (!it.isSuccessful) return@use null
+                            JSONObject(it.body!!.string()).getString("path")
+                        }
+                    }
+                        .getOrNull()
+                }
+            if (current != generation) return@launch
+            uploading = false
+            if (path.isNullOrBlank())
+                error =
+                    "Upload failed. Check access and file size (up to 32 MiB or your server limit)."
+            else if (sessions.none { it.key == session.key && it.mapping == session.mapping })
+                error = "The session changed. File path omitted."
+            else
+                drafts[session.key] =
+                    listOf(drafts[session.key].orEmpty().trimEnd(), path)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" ")
+        }
+    }
+
+    fun send() {
+        val key = selected?.key ?: return
+        val original = draft
+        if (!online || sending || uploading || original.isBlank()) return
+        sending = true
+        val body = JSONObject().put("clientId", UUID.randomUUID()).put("text", original.trim())
+        action("/api/v1/conversations/$key/messages", body) {
+            sending = false
+            if (it?.optBoolean("ok") == true && drafts[key] == original) drafts.remove(key)
+        }
+    }
+
+    fun older() {
+        val cursor = timeline.cursor ?: return
+        if (loading || !online || subscription.isEmpty()) return
+        val active = timeline
+        loading = true
+        action(
+            "/api/v1/conversations/${selected!!.key}/rows?subscriptionId=$subscription&before=${Uri.encode(cursor)}"
+        ) {
+            if (timeline !== active) return@action
+            loading = false
+            if (it != null && active.cursor == cursor) {
+                active.older(it)
+                history = active.cursor != null
+                rows = active.rows()
+            }
+        }
+    }
+
+    fun showTrace(turn: String) {
+        val active = timeline
+        trace = "Loading…"
+        action(
+            "/api/v1/conversations/${selected!!.key}/turns/${Uri.encode(turn)}/trace?subscriptionId=$subscription"
+        ) {
+            if (timeline === active && trace != null)
+                trace =
+                    it?.traceText()?.ifBlank { "No trace available." } ?: "Unable to read trace."
+        }
+    }
+
+    fun interrupt() = action("/api/v1/conversations/${selected!!.key}/interrupt", JSONObject()) {}
+
+    fun goal(name: String, objective: String? = null) {
+        val body = JSONObject().put("requestId", UUID.randomUUID()).put("action", name)
+        if (objective != null) body.put("objective", objective.trim())
+        action("/api/v1/conversations/${selected!!.key}/goal", body) {}
+    }
+
+    override fun onCleared() {
+        close()
+        http.dispatcher.cancelAll()
+    }
+}
