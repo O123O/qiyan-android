@@ -219,6 +219,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
 
     private fun openSocket() {
         val cursor = alerts.cursor
+        val previews = alerts.previews && !alerts.locked
         socket =
             http.newWebSocket(
                 request("/ws").build(),
@@ -229,6 +230,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
                                 .put("type", "hello")
                                 .put("protocol", 1)
                                 .put("alertsAfter", cursor)
+                                .put("previews", previews)
                                 .toString()
                         )
                     }
@@ -422,9 +424,14 @@ class Client(private val app: Application) : AndroidViewModel(app) {
             pushAgain = true
             return
         }
+        val identity = vault.identity() ?: return
+        val previews = push.enabled && alerts.previews && !alerts.locked
         val fid = if (push.enabled) push.fid() ?: return else JSONObject.NULL
         val body =
-            JSONObject().put("fid", fid).put("muted", org.json.JSONArray(alerts.muted.toList()))
+            JSONObject()
+                .put("fid", fid)
+                .put("previews", previews)
+                .put("muted", org.json.JSONArray(alerts.muted.toList()))
         val req =
             request("/api/device/push")
                 .header("X-QiYan-Device", "1")
@@ -435,7 +442,26 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val ok =
                 withContext(Dispatchers.IO) {
-                    runCatching { http.newCall(req).execute().use { it.isSuccessful } }
+                    runCatching {
+                            http.newCall(req).execute().use { response ->
+                                if (!response.isSuccessful) return@use false
+                                if (previews) {
+                                    val source = response.body!!.source()
+                                    if (source.request(1025)) return@use false
+                                    val key = JSONObject(source.readUtf8()).optString("previewKey")
+                                    if (key.isEmpty()) return@use false
+                                    identity.installAlertKey(key)
+                                    if (
+                                        vault.identity() != identity ||
+                                            !push.enabled ||
+                                            !alerts.previews ||
+                                            alerts.locked
+                                    )
+                                        vault.delete(identity.alertAlias())
+                                } else vault.delete(identity.alertAlias())
+                                true
+                            }
+                        }
                         .getOrDefault(false)
                 }
             if (generation == current) {

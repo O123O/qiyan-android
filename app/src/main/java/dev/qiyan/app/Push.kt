@@ -15,7 +15,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-private const val CLOUD_ID = 55
+internal const val CLOUD_ID = 55
 
 // FCM can block while checking the current installation when auto-init changes.
 // Serialize registration and teardown across activity and service lifetimes.
@@ -67,7 +67,12 @@ class Push(private val app: Application) {
         enabled = false
         message = ""
         prefs.edit { clear() }
-        app.getSystemService(NotificationManager::class.java).cancel(CLOUD_ID)
+        val vault = Credentials(app)
+        vault.identity()?.let { vault.delete(it.alertAlias()) }
+        val manager = app.getSystemService(NotificationManager::class.java)
+        manager.activeNotifications
+            .filter { it.id == CLOUD_ID }
+            .forEach { manager.cancel(it.tag, it.id) }
         if (wasEnabled)
             registrationWorker.execute {
                 runCatching {
@@ -107,12 +112,8 @@ class PushService : FirebaseMessagingService() {
 
 fun showCloudAlert(context: Context, data: Map<String, String>) {
     val prefs = context.cloud()
-    if (
-        !prefs.getBoolean("optIn", false) ||
-            !context.canNotify() ||
-            Credentials(context).identity() == null
-    )
-        return
+    val identity = Credentials(context).identity() ?: return
+    if (!prefs.getBoolean("optIn", false) || !context.canNotify()) return
     val event = data["event"] ?: return
     if (runCatching { UUID.fromString(event).toString() }.getOrNull() != event) return
     val settings = context.getSharedPreferences("alerts", Context.MODE_PRIVATE)
@@ -130,17 +131,31 @@ fun showCloudAlert(context: Context, data: Map<String, String>) {
     manager.createNotificationChannel(
         NotificationChannel(CHANNEL, "Conversation updates", NotificationManager.IMPORTANCE_DEFAULT)
     )
-    manager.notify(
-        CLOUD_ID,
-        Notification.Builder(context, CHANNEL)
-            .setSmallIcon(R.drawable.ic_notify)
-            .setContentTitle("QiYan")
-            .setContentText("New activity · Open QiYan to review")
-            .setContentIntent(openChat(context, null))
-            .setAutoCancel(true)
-            .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .build(),
-    )
+    val detail = data["box"]?.let { identity.preview(event, it) }
+    if (detail != null && settings.getStringSet("muted", emptySet())?.contains(detail.key) == true)
+        return
+    val visible =
+        detail != null &&
+            settings.getBoolean("previews", false) &&
+            !settings.getBoolean("lock", false) &&
+            !context.getSystemService(KeyguardManager::class.java).isDeviceLocked
+    if (!prefs.getBoolean("optIn", false) || identity != Credentials(context).identity()) return
+    if (visible) {
+        val alert =
+            genericAlert(context)
+                .setContentIntent(openChat(context, detail.key))
+                .setCategory(Notification.CATEGORY_MESSAGE)
+                .details(
+                    context,
+                    detail.title,
+                    requireNotNull(alertStatus(detail.kind)),
+                    detail.reply,
+                )
+                .build()
+        manager.notify(detail.key, CLOUD_ID, alert)
+    } else {
+        manager.notify(CLOUD_ID, genericAlert(context).build())
+    }
 }
 
 @Synchronized

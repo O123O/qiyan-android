@@ -117,7 +117,7 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                             }
                             Text(
                                 client.push.message.ifEmpty {
-                                    "When disconnected, Google receives an installation ID and a random event reference. Chat and server credentials stay private."
+                                    "Google receives a delivery ID, a random event ID and any encrypted preview."
                                 },
                                 fontSize = 13.sp,
                                 lineHeight = 19.sp,
@@ -127,6 +127,19 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                                 Modifier.padding(top = 10.dp),
                                 color = colors.outlineVariant,
                             )
+                        }
+                        if (!alerts.locked) {
+                            Toggle("Rich notifications", alerts.previews) {
+                                alerts.previews(it)
+                                client.connect()
+                            }
+                            Text(
+                                "Show the worker, task status and up to 160 characters of the reply when unlocked. Push previews are encrypted for this phone.",
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = colors.onSurfaceVariant,
+                            )
+                            HorizontalDivider(Modifier.padding(top = 10.dp))
                         }
                         Toggle("Background monitoring", alerts.watching) { alerts.watch(it) }
                         Text(
@@ -182,10 +195,11 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
             ) {
                 Toggle("Require unlock", alerts.locked) {
                     alerts.lock(it)
+                    if (alerts.previews) client.connect()
                     StatusWidget.render(ctx)
                 }
                 Text(
-                    "Use biometrics or screen lock when opening QiYan. Hides names and disables quick actions.",
+                    "Use biometrics or screen lock when opening QiYan. Hides worker names and previews and disables quick actions.",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = colors.onSurfaceVariant,
