@@ -14,7 +14,7 @@ The same APK works with every compatible QiYan server. You can pair without a Go
 
 ## Install
 
-[Download the signed APK and its checksum](https://github.com/O123O/qiyan-android/releases/tag/v0.7.6). Verify the download with `sha256sum -c QiYan-0.7.6.apk.sha256` from the directory containing both files. To verify the signing certificate, run `apksigner verify --print-certs QiYan-0.7.6.apk` and compare its SHA-256 fingerprint with the release notes.
+[Download the signed APK and its checksum](https://github.com/O123O/qiyan-android/releases/tag/v0.7.7). Verify the download with `sha256sum -c QiYan-0.7.7.apk.sha256` from the directory containing both files. To verify the signing certificate, run `apksigner verify --print-certs QiYan-0.7.7.apk` and compare its SHA-256 fingerprint with the release notes.
 
 To check your installed app version and build number, open **Connection settings** from the Conversations screen. The pairing screen also shows them before you link your first server.
 
@@ -64,7 +64,7 @@ The Web UI goes idle when hidden, unfocused or unused for two minutes. You can l
 - Enable **Background monitoring** for a persistent notification with current task status. The app keeps its VPN or HTTPS connection open after the activity closes. This costs battery. With monitoring off, the app closes its server connections when the activity stops. Google push can still deliver alerts. Tap **Stop monitoring** to end the service.
 - Recent alerts can catch up after a network interruption. Force-stopping the app, device restrictions, network loss or a server restart can delay or prevent delivery.
 - On Android 12 and up with control access, reply to a detailed live alert or stop a single identified running task from the monitor when only one server is linked. These actions require device unlock. Use **Quiet hours**, individual conversation switches and Android's notification settings to control interruptions.
-- On Android 11 and up with a secure screen lock, **Require unlock** gates the app behind biometrics or the device credential. It hides names in notifications and disables quick actions. The optional home screen widget shows task counts while connected.
+- On Android 11 and up with a secure screen lock, **Require unlock** gates the app behind biometrics or the device credential. If the system prompt disappears, tap **Unlock QiYan** to retry or **Use screen lock** for your device PIN, pattern or password. The app lock hides names in notifications and disables quick actions. The optional home screen widget shows task counts while connected.
 - Paste up to four images into a draft from the clipboard or a compatible keyboard. Check the thumbnails and tap **×** to remove an image. **Send** uploads the original files with your optional message. The phone keeps unsent images in its private cache while the app process is running.
 - Use **+** to choose an image or document. Confirm the upload before its server path is added to the draft. The limit is 32 MiB or the server limit, whichever is lower. A remote worker may not have access to the server's local files.
 

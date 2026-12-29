@@ -1,9 +1,16 @@
 package dev.qiyan.app
 
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.ClipData
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.biometrics.BiometricManager.Authenticators
+import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -48,6 +55,8 @@ import androidx.compose.ui.text.input.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import io.noties.markwon.Markwon
@@ -138,17 +147,56 @@ class MainActivity : ComponentActivity() {
     }
 
     private var gated by mutableStateOf(false)
-    private var prompt: android.os.CancellationSignal? = null
+    private val prompts = UnlockPrompts()
+    private var unlockError by mutableStateOf<String?>(null)
+
+    private fun lockScreen() {
+        prompts.reset()
+        unlockError = null
+        gated = client.alerts.locked
+        if (gated) client.hosts.foreground(false)
+    }
+
+    private val screenEvents =
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                when (intent.action) {
+                    Intent.ACTION_SCREEN_OFF -> lockScreen()
+                    Intent.ACTION_USER_PRESENT -> unlock()
+                }
+            }
+        }
+
+    private fun deviceReady(): Boolean {
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        return getSystemService(PowerManager::class.java).isInteractive &&
+            !keyguard.isKeyguardLocked &&
+            !keyguard.isDeviceLocked
+    }
 
     override fun onStart() {
         super.onStart()
         screen.start()
+        ContextCompat.registerReceiver(
+            this,
+            screenEvents,
+            IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_USER_PRESENT) },
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
     }
 
     override fun onResume() {
         super.onResume()
         if (client.alerts.watching && client.alerts.service == null) client.alerts.watch(true)
-        if (gated) unlock() else client.hosts.foreground(true)
+        if (client.alerts.locked && !deviceReady()) lockScreen()
+        // Lifecycle reaches RESUMED after onResume. Focus may already have returned.
+        if (gated && client.alerts.locked) window.decorView.post { unlock() }
+        else client.hosts.foreground(true)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) unlock()
     }
 
     override fun onUserInteraction() {
@@ -162,51 +210,63 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations) {
-            screen.stop()
-            if (client.alerts.locked) gated = true
-        }
+        unregisterReceiver(screenEvents)
+        lockScreen()
+        if (!isChangingConfigurations) screen.stop()
         super.onStop()
     }
 
     override fun onDestroy() {
-        prompt?.cancel()
+        prompts.reset()
         super.onDestroy()
     }
 
-    private fun unlock() {
-        if (Build.VERSION.SDK_INT < 30 || prompt != null) return
-        val signal = android.os.CancellationSignal()
-        prompt = signal
-        android.hardware.biometrics.BiometricPrompt.Builder(this)
-            .setTitle("Unlock QiYan")
-            .setAllowedAuthenticators(
-                android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                    android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
-            )
-            .build()
-            .authenticate(
-                signal,
-                mainExecutor,
-                object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
-                    override fun onAuthenticationSucceeded(
-                        result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult
-                    ) {
-                        prompt = null
-                        gated = false
-                        if (
-                            lifecycle.currentState.isAtLeast(
-                                androidx.lifecycle.Lifecycle.State.RESUMED
-                            )
-                        )
-                            client.hosts.foreground(true)
-                    }
+    private fun unlock(manual: Boolean = false, credentialOnly: Boolean = false) {
+        if (Build.VERSION.SDK_INT < 30 || !gated || !client.alerts.locked) return
+        // Some phones resume the activity behind Keyguard, before the sensor is available.
+        if (
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                !hasWindowFocus() ||
+                !deviceReady()
+        )
+            return
+        val signal = prompts.begin(manual) ?: return
+        unlockError = null
+        val authenticators =
+            if (credentialOnly) Authenticators.DEVICE_CREDENTIAL
+            else Authenticators.BIOMETRIC_STRONG or Authenticators.DEVICE_CREDENTIAL
+        try {
+            BiometricPrompt.Builder(this)
+                .setTitle("Unlock QiYan")
+                .setAllowedAuthenticators(authenticators)
+                .build()
+                .authenticate(
+                    signal,
+                    mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(
+                            result: BiometricPrompt.AuthenticationResult
+                        ) {
+                            if (!prompts.finish(signal) || !deviceReady()) return
+                            gated = false
+                            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+                                client.hosts.foreground(true)
+                        }
 
-                    override fun onAuthenticationError(code: Int, message: CharSequence) {
-                        prompt = null
-                    }
-                },
-            )
+                        override fun onAuthenticationError(code: Int, message: CharSequence) {
+                            if (!prompts.finish(signal)) return
+                            if (
+                                code != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED &&
+                                    code != BiometricPrompt.BIOMETRIC_ERROR_CANCELED
+                            )
+                                unlockError = message.toString()
+                        }
+                    },
+                )
+        } catch (_: RuntimeException) {
+            if (prompts.finish(signal))
+                unlockError = "Could not open the system unlock prompt. Try again."
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -268,7 +328,23 @@ class MainActivity : ComponentActivity() {
                                         ) {
                                             Logo(70)
                                             Spacer(Modifier.height(22.dp))
-                                            Button(onClick = { unlock() }) { Text("Unlock QiYan") }
+                                            unlockError?.let {
+                                                Text(
+                                                    it,
+                                                    color = colors.error,
+                                                    modifier = Modifier.padding(16.dp),
+                                                )
+                                            }
+                                            Button(onClick = { unlock(manual = true) }) {
+                                                Text("Unlock QiYan")
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    unlock(manual = true, credentialOnly = true)
+                                                }
+                                            ) {
+                                                Text("Use screen lock")
+                                            }
                                         }
                                     } else if (client.route !in client.hosts.routes) Setup(client)
                                     else {
