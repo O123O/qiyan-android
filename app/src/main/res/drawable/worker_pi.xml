@@ -1,0 +1,9 @@
+<!-- Earendil Pi press kit, pi-logo-on-light.svg and pi-logo-on-dark.svg.
+     Both use the same paths and colors. See docs/worker-icons.md. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="32dp" android:height="32dp"
+    android:viewportWidth="560" android:viewportHeight="560">
+    <path android:fillColor="#f1be58" android:pathData="M560 560H420V280H560V560Z" />
+    <path android:fillColor="#f08f88" android:pathData="M420 0V280H280V140H0V0H420Z" />
+    <path android:fillColor="#4d9abf" android:pathData="M140 560H0V140H140V280H280V420H140V560Z" />
+</vector>

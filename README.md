@@ -8,7 +8,7 @@ Native Kotlin and Jetpack Compose client for the QiYan v1 conversation API. This
 <img src="docs/images/chat-dark.png" alt="The same conversation in dark mode" width="29%">
 </p>
 
-These Android 17 emulator screenshots use synthetic conversations.
+These Android 17 emulator screenshots use synthetic conversations. [Worker icons](docs/worker-icons.md) identify the provider even when the worker uses a different model.
 
 The same APK works with every compatible QiYan server. You can pair without a Google account or a custom build. The operator can enable optional Google push on the server.
 

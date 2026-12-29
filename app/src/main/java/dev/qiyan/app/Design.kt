@@ -11,6 +11,7 @@ import androidx.compose.ui.draw.*
 import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.*
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
@@ -218,20 +219,37 @@ fun Avatar(s: Session, size: Int = 42) {
         Logo(size)
         return
     }
-    val palette =
-        when (s.provider) {
-            "claude" -> Color(0xffaf5328) to Symbol.Spark
-            "cursor" -> Color(0xff6756b3) to Symbol.Code
-            "pi" -> Color(0xff00776e) to Symbol.Chat
-            else -> Color(0xff2366a6) to Symbol.Code
+    val bounds = Modifier.size(size.dp)
+    // Provider IDs are independent of the selected model and worker nickname.
+    when (s.provider) {
+        "codex" -> Image(painterResource(R.drawable.worker_codex), "Codex worker", bounds)
+        "cursor" ->
+            Image(
+                painterResource(R.drawable.worker_grok_build),
+                "Grok Build (Cursor) worker",
+                bounds,
+            )
+        "claude" ->
+            Image(
+                painterResource(R.drawable.worker_claude),
+                "Claude worker",
+                bounds.clip(RoundedCornerShape(22)),
+            )
+        "pi" ->
+            Image(
+                painterResource(R.drawable.worker_pi),
+                "Pi worker",
+                bounds.padding((size / 6f).dp),
+            )
+        else -> {
+            val accent = MaterialTheme.colorScheme.primary
+            Box(
+                bounds.background(accent.copy(alpha = .11f), RoundedCornerShape(32)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Glyph(Symbol.Code, tint = accent, size = size / 2)
+            }
         }
-    val accent =
-        if (isSystemInDarkTheme()) lerp(palette.first, Color.White, .48f) else palette.first
-    Box(
-        Modifier.size(size.dp).background(accent.copy(.11f), RoundedCornerShape((size * .32f).dp)),
-        contentAlignment = Alignment.Center,
-    ) {
-        Glyph(palette.second, tint = accent, size = size / 2)
     }
 }
 

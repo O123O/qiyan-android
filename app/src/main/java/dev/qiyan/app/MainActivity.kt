@@ -1003,7 +1003,7 @@ private fun Bubble(
     ) {
         if (agent) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Avatar(s, 26)
+                Avatar(source, 26)
                 Text(
                     row.author.ifEmpty { s.title },
                     color = colors.primary,
