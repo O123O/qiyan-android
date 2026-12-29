@@ -1,22 +1,17 @@
 plugins {
-    id("com.google.gms.google-services") version "4.6.0" apply false
     id("com.android.application") version "9.1.1"
     id("org.jetbrains.kotlin.plugin.compose") version "2.3.10"
 }
-
-val pushConfigured = file("google-services.json").isFile && !providers.gradleProperty("withoutFirebase").isPresent
-if (pushConfigured) apply(plugin = "com.google.gms.google-services")
 
 android {
     namespace = "dev.qiyan.app"
     compileSdk = 37
     defaultConfig {
-        buildConfigField("boolean","PUSH_CONFIGURED",pushConfigured.toString())
         applicationId = "dev.qiyan.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 4
-        versionName = "0.3.1"
+        versionCode = 5
+        versionName = "0.4.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
@@ -29,7 +24,7 @@ android {
             matchingFallbacks += "release"
         }
     }
-    buildFeatures { compose = true; buildConfig=true }
+    buildFeatures { compose = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

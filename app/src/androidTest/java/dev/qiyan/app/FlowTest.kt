@@ -110,6 +110,8 @@ class FlowTest {
         val cloud = context.getSharedPreferences("cloud", 0)
         assertFalse(cloud.getBoolean("optIn", false))
         assertTrue(com.google.firebase.FirebaseApp.getApps(context).isEmpty())
+        assertNull(active.push.config)
+        assertFalse(active.push.enabled)
         cloud.edit().putBoolean("optIn", true).apply()
         val event = java.util.UUID.randomUUID().toString()
         showCloudAlert(context, mapOf("event" to event, "body" to "ignored"))
@@ -263,5 +265,39 @@ class FlowTest {
             (0 until devices.length()).none { devices.getJSONObject(it).getString("id") == id }
         }
         ui.waitUntil(5000) { manager.activeNotifications.isEmpty() }
+        assertTrue(cloud.all.isEmpty())
+        // Exercise default-app switching with synthetic local Android options.
+        // Auto-init is disabled. No registration or service account is required.
+        fun options(sender: String) =
+            requireNotNull(
+                PushConfig.parse(
+                    JSONObject()
+                        .put("projectId", "sample-$sender")
+                        .put("senderId", sender)
+                        .put("appId", "1:$sender:android:abc123")
+                        .put("apiKey", "A" + "x".repeat(38))
+                )
+            )
+        val first = options("111111")
+        val second = options("222222")
+        cloud
+            .edit()
+            .putBoolean("optIn", true)
+            .putString("config", first.encode())
+            .putString("device", id)
+            .apply()
+        assertEquals(first, cloud.config(id))
+        assertNull(cloud.config("different"))
+        val appA = first.initialize(context)
+        assertSame(appA, first.initialize(context))
+        assertTrue(runCatching { second.initialize(context) }.isFailure)
+        appA.delete()
+        val appB = second.initialize(context)
+        assertEquals(second.senderId, appB.options.gcmSenderId)
+        appB.delete()
+        context.restoreCloud()
+        assertFalse(cloud.getBoolean("optIn", false))
+        assertTrue(com.google.firebase.FirebaseApp.getApps(context).isEmpty())
+        cloud.edit().clear().apply()
     }
 }

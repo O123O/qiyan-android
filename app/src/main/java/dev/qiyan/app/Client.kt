@@ -143,6 +143,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         vault.save(identity, grant)
         readOnly = grant.readOnly
         pushAvailable = grant.pushAvailable
+        push.configure(identity, grant.pushConfig.takeIf { pushAvailable })
         token = grant.token
         openSocket()
     }
@@ -159,7 +160,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         close()
         generation++
         http.dispatcher.cancelAll()
-        push.stop()
+        push.disconnect()
         pushAvailable = false
         pushUpdating = false
         pushAgain = false
@@ -329,7 +330,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
                     return
                 }
                 alerts.connected()
-                if (push.enabled && pushAvailable) syncPush()
+                if (pushAvailable && (push.enabled || push.needsRemoval())) syncPush()
                 alerts.cursor = e.optString("alertCursor")
                 requested = ""
                 backoff = 1
@@ -430,6 +431,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         val body =
             JSONObject()
                 .put("fid", fid)
+                .put("senderId", push.config?.senderId.takeIf { push.enabled })
                 .put("previews", previews)
                 .put("muted", org.json.JSONArray(alerts.muted.toList()))
         val req =

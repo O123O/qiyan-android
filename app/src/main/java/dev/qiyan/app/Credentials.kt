@@ -40,7 +40,12 @@ class AccessDenied : IOException()
 
 data class Identity(val origin: String, val id: String, val alias: String)
 
-data class Grant(val token: String, val readOnly: Boolean, val pushAvailable: Boolean)
+data class Grant(
+    val token: String,
+    val readOnly: Boolean,
+    val pushAvailable: Boolean,
+    val pushConfig: PushConfig?,
+)
 
 private fun keys() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
@@ -141,6 +146,7 @@ class Credentials(context: Context) {
             token,
             answer.optString("access") != "control",
             answer.optBoolean("pushAvailable"),
+            PushConfig.parse(answer.optJSONObject("pushConfig")),
         )
     }
 
