@@ -37,6 +37,10 @@ Rich notifications are a separate opt-in. The phone imports a per-device AES-256
 
 Pending intents target private components and expire when credentials are cleared. Only direct reply uses a mutable pending intent for Android RemoteInput. Actions require an unlocked device and send mapping and turn guards to the server. An unconfirmed action asks the user to inspect the conversation. App lock gates the UI and removes notification actions. It does not wrap the connection key because the monitoring service needs that key while the screen is locked.
 
-## Scope
+## Messages and files
 
-Code blocks use lightweight keyword and diff highlighting. The document picker grants access to an individual file for a confirmed upload using the existing Web UI endpoint. No arbitrary links or remote images are loaded from Markdown. File management, Git, shell commands and remote file previews stay in the browser. Session capabilities such as traces and goal actions depend on the provider. Store distribution requires separate signing and review of the foreground service use.
+Markwon renders styled text and lightweight code highlighting. Compose displays scrollable tables, fenced code and display math. [Compose Latex](https://github.com/huarangmeng/latex) renders on the device. Plain paragraphs use its inline content API. Paragraphs with Markdown styles use native image spans over the original formula text. Source mode preserves the complete reply in one selectable view. Formula size, nesting and block counts are bounded. This is a subset of TeX.
+
+A confirmed upload uses the Web UI upload endpoint. Control devices preview project files and recent uploads through the [conversation API](https://github.com/O123O/qiyan-bot/blob/main/docs/development/client-api-running.md#file-previews). Keep secrets out of projects accessible to those devices. Each preview is tied to a server, conversation and mapping. The app delays thumbnail requests until a row stays composed in the foreground, limits thumbnail downloads to two at a time, downsamples images and keeps an 8 MiB memory cache. External HTTP and HTTPS links require confirmation. Android handles them without QiYan authentication headers.
+
+PDF pages render on demand in an isolated service on Android 9 and later. Downloads use the system document picker and require user action. General file management, Git and shell commands stay in the browser. Session capabilities such as traces and goal actions depend on the provider. Store distribution requires separate signing and review of the foreground service use.

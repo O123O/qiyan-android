@@ -67,6 +67,126 @@ class FlowTest {
     }
 
     @Test
+    fun richMessages() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val context = inst.targetContext
+        if (android.os.Build.VERSION.SDK_INT >= 37)
+            inst.uiAutomation.grantRuntimePermission(context.packageName, LOCAL)
+        pair("control")
+        ui.onNodeWithText("mobile").performClick()
+        awaitText("Trace")
+        val msg =
+            "Energy \$E=mc^2\$ and \\(x_1\\)\n\n\$\$\\frac{a+b}{c} = " +
+                "x_1 + ".repeat(10) +
+                "x_2\$\$\n\n| Experiment | Measured duration | Expected duration |\n|---|---|---|\n| **A** \$x_1\$ | 42 | 43 |\n\n```kotlin\nval answer = \"a very long line in a code block that scrolls sideways\"\n```"
+        val raw = "All done. " + msg
+        val client = context.hosts.current!!
+        ui.runOnIdle { client.editDraft(client.selected!!, msg) }
+        tap("Send")
+        ui.waitUntil(12000) { client.rows.any { it.body == raw } }
+        ui.waitUntil(12000) {
+            ui.onAllNodesWithTag("inline-formula").fetchSemanticsNodes().size == 2
+        }
+        ui.onNodeWithTag("display-formula").assertExists()
+        for (tag in listOf("equation-scroll", "table-scroll", "code-scroll")) {
+            val node = ui.onNodeWithTag(tag)
+            val range =
+                node
+                    .fetchSemanticsNode()
+                    .config[
+                        androidx.compose.ui.semantics.SemanticsProperties.HorizontalScrollAxisRange]
+            assertTrue("Overflows " + tag, range.maxValue() > 0f)
+            node.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.ScrollBy) {
+                it(90f, 0f)
+            }
+            ui.waitUntil(3000) { range.value() > 0f }
+        }
+        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+        ui.onAllNodesWithContentDescription("Copy message")
+            .onFirst()
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        ui.waitUntil(4000) { clipboard.primaryClip?.getItemAt(0)?.text?.toString() == raw }
+        ui.onAllNodesWithContentDescription("Show message source")
+            .onFirst()
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        ui.onNodeWithTag("message-source").assertTextEquals(raw)
+        val window = ui.activity.window
+        ui.runOnIdle {
+            val v = window.decorView.findViewWithTag<android.widget.TextView>("message-source")
+            assertTrue(v.isTextSelectable)
+            val start = raw.indexOf("E=mc")
+            android.text.Selection.setSelection(v.text as android.text.Spannable, start, start + 6)
+            assertTrue(v.onTextContextMenuItem(android.R.id.copy))
+        }
+        ui.waitUntil(4000) { clipboard.primaryClip?.getItemAt(0)?.text?.toString() == "E=mc^2" }
+        ui.onNodeWithContentDescription("Show rendered message")
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        ui.onNodeWithTag("table-scroll").assertExists()
+        ui.runOnIdle { client.disconnect() }
+        awaitText("Link to QiYan")
+    }
+
+    @Test
+    fun filePreviews() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val context = inst.targetContext
+        if (android.os.Build.VERSION.SDK_INT >= 37)
+            inst.uiAutomation.grantRuntimePermission(context.packageName, LOCAL)
+        pair("control")
+        ui.onNodeWithText("mobile").performClick()
+        awaitText("Trace")
+        fun open(path: String) {
+            tap("Preview file")
+            ui.onNodeWithTag("file-path").performTextReplacement(path)
+            ui.onNodeWithText("Preview")
+                .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        }
+        open("Notes.md")
+        awaitText("Show source")
+        ui.onNodeWithText("Show source").performClick()
+        awaitText("# Release notes\nA project preview.")
+        tap("Close preview")
+        open("report.pdf")
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            awaitText("Page 1 of 2")
+            ui.waitUntil(8000) {
+                ui.onAllNodesWithContentDescription("PDF page 1").fetchSemanticsNodes().isNotEmpty()
+            }
+            ui.onNodeWithText("Next").performClick()
+            awaitText("Page 2 of 2")
+            ui.waitUntil(8000) {
+                ui.onAllNodesWithContentDescription("PDF page 2").fetchSemanticsNodes().isNotEmpty()
+            }
+        }
+        tap("Close preview")
+        val msg = "![Brand](logo.png) [Docs](https://example.org/help)"
+        ui.onNodeWithTag("composer").performTextInput(msg)
+        tap("Send")
+        ui.waitUntil(15000) {
+            ui.onAllNodesWithContentDescription("Image logo.png").fetchSemanticsNodes().isNotEmpty()
+        }
+        ui.onAllNodesWithContentDescription("Image logo.png")
+            .onFirst()
+            .performScrollTo()
+            .performClick()
+        awaitText("Save a copy")
+        ui.onNodeWithContentDescription("logo.png").assertIsDisplayed()
+        tap("Close preview")
+        ui.onAllNodesWithText("example.org")
+            .onFirst()
+            .performScrollTo()
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        awaitText("Open in browser?")
+        awaitText("https://example.org/help")
+        ui.onNodeWithText("Cancel").performClick()
+        open("missing.txt")
+        awaitText("Retry")
+        tap("Close preview")
+        ui.runOnIdle { context.hosts.current!!.disconnect() }
+        awaitText("Link to QiYan")
+    }
+
+    @Test
     fun backgroundLifetime() {
         val inst = InstrumentationRegistry.getInstrumentation()
         val ctx = inst.targetContext

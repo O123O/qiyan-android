@@ -636,6 +636,24 @@ class Client(private val app: QiYanApp, val route: String) {
         }
     }
 
+    internal suspend fun preview(session: Session, path: String, thumbnail: Boolean): FileResult {
+        val current = generation
+        fun valid() =
+            generation == current &&
+                !readOnly &&
+                app.current === this &&
+                sessions.any { session.matches(it) }
+        val ended = FileResult.Failed("Conversation unavailable.")
+        if (!online || !valid()) return ended
+        val body = JSONObject().put("path", path).put("mappingId", session.mapping)
+        val request =
+            request("/api/v1/conversations/${session.key}/preview")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+        val result = http.newCall(request).readFile(thumbnail)
+        return if (valid()) result else ended
+    }
+
     fun upload(session: Session, uri: Uri, name: String) {
         if (uploading || !online || selected != session) return
         val current = generation
