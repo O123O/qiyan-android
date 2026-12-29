@@ -79,7 +79,7 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                     }
                 TextButton(
                     onClick = {
-                        client.forget()
+                        client.disconnect()
                         close()
                     }
                 ) {
@@ -104,6 +104,30 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                             Text(if (denied) "Open Android settings" else "Enable notifications")
                         }
                     } else {
+                        if (
+                            BuildConfig.PUSH_CONFIGURED &&
+                                (client.pushAvailable || client.push.enabled)
+                        ) {
+                            Toggle("Google push alerts", client.push.enabled) {
+                                if (it) client.push.start()
+                                else {
+                                    client.push.stop()
+                                    client.syncPush()
+                                }
+                            }
+                            Text(
+                                client.push.message.ifEmpty {
+                                    "When disconnected, Google receives an installation ID and a random event reference. Chat and server credentials stay private."
+                                },
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = colors.onSurfaceVariant,
+                            )
+                            HorizontalDivider(
+                                Modifier.padding(top = 10.dp),
+                                color = colors.outlineVariant,
+                            )
+                        }
                         Toggle("Background monitoring", alerts.watching) { alerts.watch(it) }
                         Text(
                             "Keep a live status notification and stay connected after closing the app. Uses more battery.",
@@ -170,7 +194,10 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
             Spacer(Modifier.height(18.dp))
             Text("Mute conversations", fontWeight = FontWeight.Bold, color = colors.primary)
             client.sessions.forEach { s ->
-                Toggle(s.title, s.key in alerts.muted) { alerts.mute(s.key, it) }
+                Toggle(s.title, s.key in alerts.muted) {
+                    alerts.mute(s.key, it)
+                    if (client.push.enabled) client.syncPush()
+                }
             }
             Spacer(Modifier.height(12.dp))
             Button(onClick = close, modifier = Modifier.fillMaxWidth().height(52.dp)) {

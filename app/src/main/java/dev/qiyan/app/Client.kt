@@ -22,6 +22,12 @@ enum class Link {
 
 class Client(private val app: Application) : AndroidViewModel(app) {
     val alerts = Alerts(app)
+    val push = Push(app)
+    var pushAvailable by mutableStateOf(false)
+        private set
+
+    private var pushUpdating = false
+    private var pushAgain = false
     private val vault = Credentials(app)
     private val http =
         OkHttpClient.Builder()
@@ -37,6 +43,13 @@ class Client(private val app: Application) : AndroidViewModel(app) {
     private var handshake: Job? = null
     private var backoff = 1L
     private var token = ""
+    private var authentication: Job? = null
+    var fingerprint by mutableStateOf("")
+        private set
+
+    var readOnly by mutableStateOf(vault.readOnly)
+        private set
+
     private var generation = 0
     private var subscription = ""
     private var timeline = Timeline()
@@ -86,26 +99,56 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         get() = link == Link.Online
 
     init {
-        val saved = runCatching { vault.load() }.getOrNull()
-        if (saved != null) {
-            token = saved
-            connect()
+        if (vault.legacy) {
+            forget()
+            error = "Device pairing replaces the saved web token. Link this phone from the Web UI."
+        } else if (vault.identity() != null) connect()
+    }
+
+    fun pair(invite: Invitation) {
+        if (link != Link.Setup) return
+        server = invite.origin
+        link = Link.Connecting
+        error = null
+        val alias = "qiyan-" + UUID.randomUUID()
+        authentication = viewModelScope.launch {
+            try {
+                val (identity, code) =
+                    withContext(Dispatchers.IO) { vault.claim(http, invite, alias) }
+                fingerprint = code
+                val grant =
+                    withTimeoutOrNull(125000L) {
+                        var result: Grant? = null
+                        while (result == null) {
+                            delay(1500)
+                            result = withContext(Dispatchers.IO) { vault.grant(http, identity) }
+                        }
+                        result
+                    } ?: throw AccessDenied()
+                fingerprint = ""
+                authenticated(identity, grant)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: AccessDenied) {
+                reject("Pairing expired or was declined. Generate a new code.")
+            } catch (_: Exception) {
+                reject("Unable to pair. Check the address, certificate and server version.")
+            } finally {
+                if (vault.identity()?.alias != alias) vault.delete(alias)
+            }
         }
     }
 
-    fun login(address: String, secret: String) {
-        val origin = serverOrigin(address)
-        if (origin == null || !secret.trim().matches(Regex("[!-~]+"))) {
-            error = "Enter a server address and the web access token."
-            return
-        }
-        server = origin
-        token = secret.trim()
-        error = null
-        connect()
+    private fun authenticated(identity: Identity, grant: Grant) {
+        vault.save(identity, grant)
+        readOnly = grant.readOnly
+        pushAvailable = grant.pushAvailable
+        token = grant.token
+        openSocket()
     }
 
     private fun close() {
+        authentication?.cancel()
         reconnect?.cancel()
         handshake?.cancel()
         socket?.cancel()
@@ -116,7 +159,14 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         close()
         generation++
         http.dispatcher.cancelAll()
+        push.stop()
+        pushAvailable = false
+        pushUpdating = false
+        pushAgain = false
         vault.clear()
+        fingerprint = ""
+        server = ""
+        readOnly = true
         alerts.reset()
         sessions = emptyList()
         sending = false
@@ -139,6 +189,35 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         link = if (sessions.isEmpty()) Link.Connecting else Link.Retrying
         alerts.service?.refresh()
         StatusWidget.render(app)
+        val identity = vault.identity() ?: return forget()
+        authentication = viewModelScope.launch {
+            try {
+                val grant =
+                    withContext(Dispatchers.IO) { vault.grant(http, identity) }
+                        ?: throw AccessDenied()
+                authenticated(identity, grant)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: AccessDenied) {
+                reject("Device access has ended. Pair again in Linked devices.")
+            } catch (_: Exception) {
+                retry()
+            }
+        }
+    }
+
+    private fun retry() {
+        link = Link.Retrying
+        alerts.service?.refresh()
+        StatusWidget.render(app)
+        reconnect = viewModelScope.launch {
+            delay(backoff * 1000)
+            backoff = (backoff * 2).coerceAtMost(30)
+            connect()
+        }
+    }
+
+    private fun openSocket() {
         val cursor = alerts.cursor
         socket =
             http.newWebSocket(
@@ -169,7 +248,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
 
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                         webSocket.close(code, null)
-                        failed(webSocket, false)
+                        failed(webSocket, code == 4003)
                     }
 
                     override fun onFailure(
@@ -177,7 +256,7 @@ class Client(private val app: Application) : AndroidViewModel(app) {
                         t: Throwable,
                         response: Response?,
                     ) {
-                        failed(webSocket, response?.code == 401)
+                        failed(webSocket, false)
                     }
                 },
             )
@@ -196,24 +275,11 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             if (ws !== socket) return@launch
             if (unauthorized) {
-                reject("Access denied. Check the web token.")
+                reject("This phone was unlinked. Pair again in Linked devices.")
                 return@launch
             }
             close()
-            if (sessions.isEmpty() && vault.origin.isEmpty()) {
-                reject(
-                    "Cannot reach QiYan. Check the server address, VPN and local network access."
-                )
-                return@launch
-            }
-            link = Link.Retrying
-            alerts.service?.refresh()
-            StatusWidget.render(app)
-            reconnect = viewModelScope.launch {
-                delay(backoff * 1000)
-                backoff = (backoff * 2).coerceAtMost(30)
-                connect()
-            }
+            retry()
         }
     }
 
@@ -260,11 +326,8 @@ class Client(private val app: Application) : AndroidViewModel(app) {
                     reject("This server does not support protocol v1.")
                     return
                 }
-                if (vault.origin != server) {
-                    runCatching { vault.save(server, token) }
-                        .onFailure { error = "Connected for this session only." }
-                }
                 alerts.connected()
+                if (push.enabled && pushAvailable) syncPush()
                 alerts.cursor = e.optString("alertCursor")
                 requested = ""
                 backoff = 1
@@ -353,6 +416,54 @@ class Client(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun syncPush() {
+        if (!pushAvailable || token.isEmpty()) return
+        if (pushUpdating) {
+            pushAgain = true
+            return
+        }
+        val fid = if (push.enabled) push.fid() ?: return else JSONObject.NULL
+        val body =
+            JSONObject().put("fid", fid).put("muted", org.json.JSONArray(alerts.muted.toList()))
+        val req =
+            request("/api/device/push")
+                .header("X-QiYan-Device", "1")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+        val current = generation
+        pushUpdating = true
+        viewModelScope.launch {
+            val ok =
+                withContext(Dispatchers.IO) {
+                    runCatching { http.newCall(req).execute().use { it.isSuccessful } }
+                        .getOrDefault(false)
+                }
+            if (generation == current) {
+                pushUpdating = false
+                push.report(ok)
+                if (pushAgain) {
+                    pushAgain = false
+                    syncPush()
+                }
+            }
+        }
+    }
+
+    fun disconnect() {
+        val req =
+            if (token.isNotEmpty())
+                request("/api/device/unlink")
+                    .header("X-QiYan-Device", "1")
+                    .post("{}".toRequestBody("application/json".toMediaType()))
+                    .build()
+            else null
+        forget()
+        if (req != null)
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { http.newCall(req).execute().close() }
+            }
+    }
+
     fun refresh() {
         if (!online) {
             connect()
@@ -385,7 +496,9 @@ class Client(private val app: Application) : AndroidViewModel(app) {
                 }
             if (generation != current) return@launch
             if (result?.has("unauthorized") == true) {
-                reject("Access denied. Check the web token.")
+                done(null)
+                error = "Session ended. Check the conversation before retrying."
+                connect()
                 return@launch
             }
             val failure = result?.optJSONObject("error")

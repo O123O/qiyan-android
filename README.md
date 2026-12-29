@@ -12,20 +12,22 @@ These Android 17 emulator screenshots use synthetic conversations.
 
 ## Connect
 
-1. Run a [QiYan server with the v1 API](https://github.com/O123O/qiyan-bot/blob/main/docs/development/client-api-running.md). The server and the Web UI share a listener and owner token. The original design branch without the new server changes cannot serve this app.
-2. Open QiYan on your phone. Enter the Web UI origin, for example `https://qiyan.example.org`. Leave out any path, query string and token. Paste the contents of `<QIYAN_HOME>/data/web-token` in the separate token field. Keep this token private. It grants access to the entire Web UI, including shell commands.
-3. On Android 17, allow nearby devices for access to local addresses. Use HTTPS or a trusted VPN. HTTP carries the token and chat in clear text. Never expose the listener to the public internet.
-4. Open QiYan for assistant chat or select a project session. Use `@nickname message` from the assistant to address a worker. The target button controls project goals. The square stops current work. Trace appears for Cursor and Pi sessions. Tap the sliders on the conversation list to enable notifications or disconnect and remove saved credentials.
+1. Run a [QiYan server with Linked devices](https://github.com/O123O/qiyan-bot/blob/main/docs/development/client-api-running.md). Sign into the Web UI at an HTTPS origin the phone can reach. Keep the listener private. Upgrading from 0.2 clears the app's saved Web UI token on launch. Pair again using the new server.
+2. In the Web UI open **Linked devices** and choose **Link a phone**. In the app tap **Scan QR code** or use **Enter pairing code** with the copied invitation. It expires after 60 seconds. Confirm the server address. Allow access to local addresses on Android 17 when needed.
+3. Compare the code on both screens. If it matches, choose **Read only** or **Chat & worker controls** in the browser and approve within two minutes. Control access lets the phone instruct agents, upload files, change goals and interrupt work.
+4. Open QiYan for assistant chat or select a project session. Use `@nickname message` from the assistant to address a worker. The target button controls project goals. The square stops current work. Trace appears for Cursor and Pi sessions.
+5. Use **Linked devices** to revoke one phone or all phones. Access expires after 90 days without signing in. **Disconnect** in the app removes local keys and tries to unlink the device on the server. Revoke it in the browser if the phone was offline.
 
-For a phone connected to a development machine through USB, keep the server on loopback and run `adb reverse tcp:9520 tcp:9520`. Use `http://127.0.0.1:9520` in the app. Substitute the actual listener port if necessary.
+For USB development, keep the server on loopback and run `adb reverse tcp:9520 tcp:9520`. Open `http://127.0.0.1:9520` in the browser and pair as above. Substitute the actual listener port if necessary. Plain HTTP is limited to loopback.
 
 ## Notifications and privacy
 
 Open the sliders on Conversations and choose **Enable notifications**. Task completion, failure and permission denials appear in Android notifications. Tap an alert to open its chat. QiYan currently auto-declines blocked permissions, so there is no pending approval to accept.
 
+- **Google push alerts** is optional. It lets a disconnected phone receive a generic notification without a persistent connection. Google receives the installation ID, a random event ID and delivery metadata. Chat content, the server URL and QiYan credentials stay out of the push. Open QiYan to reconnect over your private network.
 - Enable **Background monitoring** for a persistent notification with current task status. The app keeps its VPN or HTTPS connection open after the activity closes. This costs battery. Tap **Stop monitoring** to end the service.
-- Recent alerts can catch up after a network interruption. Force-stopping the app, device restrictions, network loss or a server restart can delay or prevent delivery. There is no third-party push service.
-- On Android 12 and up, reply to a task alert or stop a single identified running task from the monitor. These actions require device unlock. Use **Quiet hours**, individual conversation switches and Android's notification settings to control interruptions.
+- Recent alerts can catch up after a network interruption. Force-stopping the app, device restrictions, network loss or a server restart can delay or prevent delivery.
+- On Android 12 and up with control access, reply to a task alert or stop a single identified running task from the monitor. These actions require device unlock. Use **Quiet hours**, individual conversation switches and Android's notification settings to control interruptions.
 - On Android 11 and up with a secure screen lock, **Require unlock** gates the app behind biometrics or the device credential. It hides names in notifications and disables quick actions. The optional home screen widget shows task counts while connected.
 - Use **+** to choose an image or document. Confirm the upload before its server path is added to the draft. The limit is 32 MiB or the server limit, whichever is lower. A remote worker may not have access to the server's local files.
 
@@ -37,6 +39,8 @@ Use JDK 17, Android SDK platform 37.0 and Build Tools 36.0.0 or the versions pro
 ./gradlew testDebugUnitTest lintDebug assemblePreview
 adb install -r app/build/outputs/apk/preview/app-preview.apk
 ```
+
+For Google push, register `dev.qiyan.app` with Firebase and put the Android client configuration in the ignored file `app/google-services.json` before building. Configure [FCM on the server](https://github.com/O123O/qiyan-bot/blob/main/docs/development/client-api-running.md#optional-google-push) separately. Keep the service account key off the phone and out of source control. The push switch requires the configured build, a configured server, notification permission and Google Play services for delivery. Omit the client file or pass `-PwithoutFirebase` to build without push configuration.
 
 The optimized preview uses the local debug signing key. Reuse the same key for in-place updates. Distribution signing and store publication are separate.
 
@@ -56,4 +60,4 @@ adb reverse tcp:18765 tcp:18765
 adb reverse --remove tcp:18765
 ```
 
-Stop the fixture with Ctrl+C. The instrumentation flow covers bad and valid tokens, encrypted storage, session search, paging, draft preservation through activity recreation, sending, streamed replies, notification delivery, inline replies, monitoring, quiet hours, muting, an image upload, traces, setting a goal, assistant chat and sign-out. JVM tests cover the client reducer and shared examples. See [design and limits](docs/design.md).
+Stop the fixture with Ctrl+C. The instrumentation flow covers pairing, fingerprint confirmation, revocation, read-only enforcement, Keystore identity and reconnect, session search, paging, draft preservation through activity recreation, sending, streamed replies, notification delivery, inline replies, monitoring, quiet hours, muting, an image upload, traces, setting a goal, assistant chat and sign-out. The receiver test injects a synthetic event locally. To check live delivery, use a test project and paired phone, enable Google push, turn monitoring off, close the app and trigger a task completion. Verify the generic alert before reconnecting. JVM tests cover invitation parsing, notifications, the reducer and shared examples. See [design and limits](docs/design.md).

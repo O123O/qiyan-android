@@ -1,9 +1,11 @@
 package dev.qiyan.app
 
-import android.content.Context
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
+import okhttp3.*
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -17,10 +19,44 @@ class FlowTest {
 
     private fun tap(label: String) = ui.onNodeWithContentDescription(label).performClick()
 
-    private fun login(secret: String) {
-        ui.onNodeWithTag("server").performTextReplacement("http://127.0.0.1:18765")
-        ui.onNodeWithTag("token").performTextReplacement(secret)
-        ui.onNodeWithText("Connect").performClick()
+    private val base = "http://127.0.0.1:18765"
+    private val http = OkHttpClient()
+
+    private fun admin(action: String, id: String? = null, access: String = "control"): JSONObject {
+        val data =
+            JSONObject()
+                .put("action", action)
+                .put("origin", base)
+                .put("id", id)
+                .put("access", access)
+        val req =
+            Request.Builder()
+                .url(base + "/api/devices")
+                .header("Authorization", "Bearer fixture-only")
+                .header("X-QiYan-Device", "1")
+                .post(data.toString().toRequestBody())
+                .build()
+        return http.newCall(req).execute().use {
+            check(it.isSuccessful)
+            JSONObject(it.body!!.string())
+        }
+    }
+
+    private fun pair(access: String): String {
+        val invite = admin("start")
+        ui.onNodeWithText("Enter pairing code").performClick()
+        ui.onNodeWithTag("invitation")
+            .performTextReplacement("qiyan-pair-v1|" + base + "|" + invite.getString("code"))
+        ui.onNodeWithText("Link phone").performClick()
+        ui.onNodeWithText("Continue").performClick()
+        awaitText("Check the code")
+        val pending = admin("list").getJSONObject("pending")
+        val id = pending.getString("id")
+        ui.onNodeWithTag("fingerprint")
+            .assertTextEquals(pending.getString("fingerprint").chunked(4).joinToString(" · "))
+        admin("approve", id, access)
+        awaitText("mobile")
+        return id
     }
 
     @Test
@@ -35,22 +71,25 @@ class FlowTest {
                 context.packageName,
                 "android.permission.ACCESS_LOCAL_NETWORK",
             )
-        if (ui.onAllNodesWithText("Connect").fetchSemanticsNodes().isEmpty()) {
-            tap("Connection settings")
-            ui.onNodeWithText("Disconnect").performClick()
-        }
-        login("invalid")
-        awaitText("Access denied. Check the web token.")
-        login("fixture-only")
-        awaitText("mobile")
-        assertEquals("fixture-only", Credentials(context).load())
-        assertFalse(
-            context
-                .getSharedPreferences("connection", Context.MODE_PRIVATE)
-                .all
-                .values
-                .contains("fixture-only")
+        val read = pair("read")
+        ui.onNodeWithText("mobile").performClick()
+        awaitText("Read-only device")
+        ui.onNodeWithTag("composer").assertDoesNotExist()
+        admin("revoke", read)
+        awaitText("Link to QiYan")
+        assertNull(Credentials(context).identity())
+        val id = pair("control")
+        val stored = Credentials(context).identity()!!
+        assertEquals(id, stored.id)
+        assertEquals(
+            setOf("alias", "device", "origin", "read"),
+            context.getSharedPreferences("connection", 0).all.keys,
         )
+        val store = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        assertNull(store.getKey(stored.alias, null).encoded)
+        val active = (context.applicationContext as QiYanApp).current!!
+        ui.runOnIdle { active.connect() }
+        awaitText("Online")
         tap("Connection settings")
         ui.onNodeWithText("Background monitoring").performClick()
         ui.waitUntil(5000) {
@@ -60,6 +99,27 @@ class FlowTest {
         ui.onNodeWithText("From 22:00").assertExists()
         ui.onNodeWithText("Quiet hours").performClick()
         ui.onNodeWithText("Done").performScrollTo().performClick()
+        // Exercise the data-only receiver without contacting Google or enrolling a device.
+        val registrationThread =
+            registrationWorker.submit<Boolean> {
+                android.os.Looper.myLooper() != android.os.Looper.getMainLooper()
+            }
+        assertTrue(registrationThread.get(5, java.util.concurrent.TimeUnit.SECONDS))
+        val cloud = context.getSharedPreferences("cloud", 0)
+        assertFalse(cloud.getBoolean("optIn", false))
+        assertTrue(com.google.firebase.FirebaseApp.getApps(context).isEmpty())
+        cloud.edit().putBoolean("optIn", true).apply()
+        val event = java.util.UUID.randomUUID().toString()
+        showCloudAlert(context, mapOf("event" to event, "body" to "ignored"))
+        ui.waitUntil(5000) { manager.activeNotifications.any { it.id == 55 } }
+        val generic = manager.activeNotifications.first { it.id == 55 }.notification
+        assertEquals(
+            "New activity · Open QiYan to review",
+            generic.extras.getString(android.app.Notification.EXTRA_TEXT),
+        )
+        assertFalse(markFirst(context, event))
+        cloud.edit().clear().apply()
+        manager.cancel(55)
         tap("Search")
         ui.onNodeWithText("Search projects or assistants").performTextInput("mobile")
         tap("Search")
@@ -129,8 +189,10 @@ class FlowTest {
         tap("Back")
         tap("Connection settings")
         ui.onNodeWithText("Disconnect").performClick()
-        awaitText("Connect")
-        assertNull(Credentials(context).load())
+        awaitText("Link to QiYan")
+        assertNull(Credentials(context).identity())
+        assertFalse(store.containsAlias(stored.alias))
+        ui.waitUntil(5000) { admin("list").getJSONArray("devices").length() == 0 }
         ui.waitUntil(5000) { manager.activeNotifications.isEmpty() }
     }
 }

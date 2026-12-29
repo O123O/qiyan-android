@@ -1,59 +1,168 @@
 package dev.qiyan.app
 
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import android.util.Base64
 import androidx.core.content.edit
-import java.security.KeyStore
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
+import java.io.IOException
+import java.security.*
+import java.security.spec.ECGenParameterSpec
+import java.util.Base64
+import java.util.UUID
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+
+data class Invitation(val origin: String, val code: String)
+
+fun invitation(text: String): Invitation? {
+    val p = text.trim().split('|')
+    if (
+        p.size != 3 ||
+            p[0] != "qiyan-pair-v1" ||
+            p[1].length > 512 ||
+            !p[2].matches(Regex("[a-zA-Z0-9_-]{43}"))
+    )
+        return null
+    val origin = serverOrigin(p[1]) ?: return null
+    if (
+        origin != p[1] ||
+            !(origin.startsWith("https://") ||
+                Regex("""http://(127\.0\.0\.1|localhost|\[::1])(:\d+)?""").matches(origin))
+    )
+        return null
+    return Invitation(origin, p[2])
+}
+
+class AccessDenied : IOException()
+
+data class Identity(val origin: String, val id: String, val alias: String)
+
+data class Grant(val token: String, val readOnly: Boolean, val pushAvailable: Boolean)
+
+private fun keys() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+private fun encode(bytes: ByteArray) = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+
+private fun proof(alias: String, message: String): String {
+    val key = keys().getKey(alias, null) as? PrivateKey ?: throw AccessDenied()
+    return Signature.getInstance("SHA256withECDSA").run {
+        initSign(key)
+        update(message.toByteArray())
+        encode(sign())
+    }
+}
+
+private fun request(
+    http: OkHttpClient,
+    origin: String,
+    route: String,
+    body: JSONObject,
+): JSONObject {
+    val req =
+        Request.Builder()
+            .url("$origin/api/device/$route")
+            .header("X-QiYan-Device", "1")
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+    return http.newCall(req).execute().use {
+        if (it.code == 401) throw AccessDenied()
+        if (!it.isSuccessful) throw IOException("Pairing endpoint unavailable")
+        val source = it.body!!.source()
+        if (source.request(8193)) throw IOException("Invalid device response")
+        JSONObject(source.readUtf8())
+    }
+}
 
 class Credentials(context: Context) {
     private val prefs = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
+    val legacy
+        get() = prefs.contains("sealed")
+
     val origin
         get() = prefs.getString("origin", "").orEmpty()
 
-    private fun key(): SecretKey {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        return store.getKey("connection", null) as? SecretKey
-            ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
-                init(
-                    KeyGenParameterSpec.Builder(
-                            "connection",
-                            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-                        )
-                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                        .build()
-                )
-                generateKey()
-            }
+    val readOnly
+        get() = prefs.getBoolean("read", true)
+
+    fun identity(): Identity? {
+        val id = prefs.getString("device", null) ?: return null
+        val alias = prefs.getString("alias", null) ?: return null
+        return Identity(origin, id, alias)
     }
 
-    fun save(server: String, token: String) {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key())
-        cipher.updateAAD(server.toByteArray())
-        val sealed = cipher.iv + cipher.doFinal(token.toByteArray())
+    fun claim(http: OkHttpClient, invite: Invitation, alias: String): Pair<Identity, String> {
+        val pub =
+            KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore").run {
+                initialize(
+                    KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+                        .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                        .setDigests(KeyProperties.DIGEST_SHA256)
+                        .build()
+                )
+                generateKeyPair().public.encoded
+            }
+        val fingerprint =
+            MessageDigest.getInstance("SHA-256")
+                .digest(pub)
+                .take(6)
+                .joinToString("") { "%02X".format(it) }
+                .chunked(4)
+                .joinToString(" · ")
+        val body =
+            JSONObject()
+                .put("code", invite.code)
+                .put("origin", invite.origin)
+                .put("name", Build.MODEL.take(64).ifBlank { "Android" })
+                .put("publicKey", encode(pub))
+                .put("signature", proof(alias, "qiyan-link-v1\n${invite.origin}\n${invite.code}"))
+        val id = request(http, invite.origin, "claim", body).getString("id")
+        require(UUID.fromString(id).toString() == id)
+        return Identity(invite.origin, id, alias) to fingerprint
+    }
+
+    // Null means that the owner has not yet confirmed this phone in the Web UI.
+    fun grant(http: OkHttpClient, identity: Identity): Grant? {
+        val (origin, id, alias) = identity
+        val body = JSONObject().put("id", id)
+        val result = request(http, origin, "challenge", body)
+        if (result.optBoolean("pending")) return null
+        val nonce = result.getString("nonce")
+        require(nonce.matches(Regex("[A-Za-z0-9_-]{43}")))
+        body
+            .put("nonce", nonce)
+            .put("signature", proof(alias, "qiyan-access-v1\n$origin\n$id\n$nonce"))
+        val answer = request(http, origin, "access", body)
+        val token = answer.getString("token")
+        require(token.matches(Regex("qd_[A-Za-z0-9_-]{43}")))
+        return Grant(
+            token,
+            answer.optString("access") != "control",
+            answer.optBoolean("pushAvailable"),
+        )
+    }
+
+    fun save(identity: Identity, grant: Grant) {
         prefs.edit {
-            putString("origin", server)
-            putString("sealed", Base64.encodeToString(sealed, Base64.NO_WRAP))
+            clear()
+            putString("origin", identity.origin)
+            putString("device", identity.id)
+            putString("alias", identity.alias)
+            putBoolean("read", grant.readOnly)
         }
     }
 
-    fun load(): String? {
-        val data = prefs.getString("sealed", null) ?: return null
-        val sealed = Base64.decode(data, Base64.NO_WRAP)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, sealed, 0, 12))
-        cipher.updateAAD(origin.toByteArray())
-        return String(cipher.doFinal(sealed, 12, sealed.size - 12), Charsets.UTF_8)
+    fun clear() {
+        val alias = identity()?.alias
+        val old = legacy
+        prefs.edit { clear() }
+        if (alias != null) delete(alias)
+        if (old) delete("connection")
     }
 
-    fun clear() {
-        prefs.edit { clear() }
+    fun delete(alias: String) {
+        runCatching { keys().deleteEntry(alias) }
     }
 }
