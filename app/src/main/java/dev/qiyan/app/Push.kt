@@ -24,88 +24,150 @@ internal val registrationWorker = Executors.newSingleThreadExecutor()
 private fun Context.cloud() = getSharedPreferences("cloud", Context.MODE_PRIVATE)
 
 fun Context.restoreCloud() {
-    if (BuildConfig.PUSH_CONFIGURED && cloud().getBoolean("optIn", false))
-        FirebaseApp.initializeApp(this)
+    val prefs = cloud()
+    if (!prefs.getBoolean("optIn", false)) return
+    val config = prefs.config(Credentials(this).identity()?.id)
+    if (config == null || runCatching { config.initialize(this) }.isFailure) {
+        // Never reuse an unbound registration from a project-specific build.
+        prefs.edit {
+            clear()
+            putBoolean("remove", true)
+        }
+    }
+}
+
+private fun stopFirebase() {
+    val current = runCatching { FirebaseApp.getInstance() }.getOrNull() ?: return
+    runCatching {
+        val messaging = FirebaseMessaging.getInstance()
+        messaging.isAutoInitEnabled = false
+        Tasks.await(messaging.unregister(), 20, TimeUnit.SECONDS)
+    }
+    runCatching { Tasks.await(FirebaseInstallations.getInstance().delete(), 20, TimeUnit.SECONDS) }
+    current.delete()
 }
 
 class Push(private val app: Application) {
     private val prefs = app.cloud()
-    var enabled by mutableStateOf(prefs.getBoolean("optIn", false))
+    var config by mutableStateOf(prefs.config(Credentials(app).identity()?.id))
+        private set
+
+    var enabled by mutableStateOf(config != null)
         private set
 
     var message by mutableStateOf("")
         private set
 
+    fun configure(identity: Identity, next: PushConfig?) {
+        if (enabled && (next == null || prefs.config(identity.id) != next)) {
+            stop()
+            message = "Firebase settings changed. Enable push again to use this project."
+        }
+        config = next
+        if (enabled && fid() == null) start()
+    }
+
     fun start() {
-        if (!BuildConfig.PUSH_CONFIGURED || !app.canNotify()) return
+        val options = config ?: return
+        val device = Credentials(app).identity()?.id ?: return
+        if (!app.canNotify()) return
+        val attempt = UUID.randomUUID().toString()
         enabled = true
-        prefs.edit { putBoolean("optIn", true) }
+        prefs.edit {
+            clear()
+            putString("device", device)
+            putString("config", options.encode())
+            putString("attempt", attempt)
+            putBoolean("optIn", true)
+        }
         message = "Setting up Google notifications…"
         registrationWorker.execute {
+            if (prefs.getString("attempt", null) != attempt) return@execute
             val result = runCatching {
-                app.restoreCloud()
+                options.initialize(app)
                 val messaging = FirebaseMessaging.getInstance()
                 Tasks.await(messaging.register(), 45, TimeUnit.SECONDS)
                 messaging.isAutoInitEnabled = true
                 Tasks.await(FirebaseInstallations.getInstance().id, 30, TimeUnit.SECONDS)
             }
             android.os.Handler(app.mainLooper).post {
-                if (enabled && prefs.getBoolean("optIn", false)) {
-                    result.fold(::registered) { failed() }
+                if (prefs.getString("attempt", null) == attempt) {
+                    result.fold({ registered(app, it, attempt) }) {
+                        val active = (app as QiYanApp).current?.push ?: this
+                        active.stop()
+                        active.message =
+                            "Registration failed. Check server settings, Google Play services and network access."
+                    }
                 }
             }
         }
-    }
-
-    private fun failed() {
-        stop()
-        message = "Registration failed. Check Google Play services and network access."
     }
 
     fun stop() {
         val wasEnabled = enabled
         enabled = false
         message = ""
-        prefs.edit { clear() }
+        prefs.edit {
+            clear()
+            putBoolean("remove", true)
+        }
         val vault = Credentials(app)
         vault.identity()?.let { vault.delete(it.alertAlias()) }
         val manager = app.getSystemService(NotificationManager::class.java)
         manager.activeNotifications
             .filter { it.id == CLOUD_ID }
             .forEach { manager.cancel(it.tag, it.id) }
-        if (wasEnabled)
-            registrationWorker.execute {
-                runCatching {
-                    val messaging = FirebaseMessaging.getInstance()
-                    messaging.isAutoInitEnabled = false
-                    Tasks.await(messaging.unregister(), 45, TimeUnit.SECONDS)
-                }
-            }
+        if (wasEnabled) registrationWorker.execute { stopFirebase() }
     }
 
-    fun registered(fid: String) {
-        if (!enabled) return
-        prefs.edit { putString("fid", fid) }
-        (app as QiYanApp).current?.syncPush()
+    fun disconnect() {
+        stop()
+        config = null
+        prefs.edit { clear() }
     }
 
     fun fid() = prefs.getString("fid", null)
 
+    fun needsRemoval() = prefs.getBoolean("remove", false)
+
     fun report(success: Boolean) {
+        if (success && !enabled) prefs.edit { remove("remove") }
         message =
             if (!success) "Unable to update the server. Reconnect and try again."
             else if (enabled) "Ready for background alerts" else ""
     }
 }
 
+// Only the current pairing can publish a registration. An old callback may arrive
+// after a user turned push off or completed a new pairing in the same process.
+private fun registered(context: Context, fid: String, attempt: String) {
+    val prefs = context.cloud()
+    if (
+        prefs.getString("attempt", null) != attempt ||
+            prefs.config(Credentials(context).identity()?.id) == null
+    )
+        return
+    if (prefs.getString("fid", null) == fid) return
+    prefs.edit { putString("fid", fid) }
+    (context.applicationContext as QiYanApp).current?.syncPush()
+}
+
 class PushService : FirebaseMessagingService() {
     override fun onRegistered(installationId: String) {
-        if (!cloud().getBoolean("optIn", false)) return
-        cloud().edit { putString("fid", installationId) }
-        android.os.Handler(mainLooper).post { (application as QiYanApp).current?.syncPush() }
+        val attempt = cloud().getString("attempt", null) ?: return
+        registrationWorker.execute {
+            if (cloud().getString("attempt", null) != attempt) return@execute
+            val actual = runCatching {
+                Tasks.await(FirebaseInstallations.getInstance().id, 30, TimeUnit.SECONDS)
+            }.getOrNull()
+            if (actual == installationId)
+                android.os.Handler(mainLooper).post { registered(this, installationId, attempt) }
+        }
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
+        val config = cloud().config(Credentials(this).identity()?.id) ?: return
+        if (message.from != config.senderId) return
         showCloudAlert(this, message.data)
     }
 }

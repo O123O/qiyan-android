@@ -10,6 +10,8 @@ Native Kotlin and Jetpack Compose client for the QiYan v1 conversation API. This
 
 These Android 17 emulator screenshots use synthetic conversations.
 
+The same APK works with every compatible QiYan server. You can pair without a Google account or a custom build. The operator can enable optional Google push on the server.
+
 ## Connect
 
 1. Run a [QiYan server with Linked devices](https://github.com/O123O/qiyan-bot/blob/main/docs/development/client-api-running.md). Sign into the Web UI at an HTTPS origin the phone can reach. Keep the listener private. Upgrading from 0.2 clears the app's saved Web UI token on launch. Pair again using the new server.
@@ -41,9 +43,9 @@ Use JDK 17, Android SDK platform 37.0 and Build Tools 36.0.0 or the versions pro
 adb install -r app/build/outputs/apk/preview/app-preview.apk
 ```
 
-If you are linking a phone to an existing server, use its operator's matching build. You do not need a Firebase console account. Each independent server operator who wants Google push needs to set up a project and build the app with its client configuration.
+The APK contains no project-specific Firebase settings. The build ignores local `google-services.json` files. Operators who want Google push can [configure their own Firebase project on the server](https://github.com/O123O/qiyan-bot/blob/main/docs/development/client-api-running.md#optional-google-push). Keep the service account key on the server.
 
-For Google push, register `dev.qiyan.app` with Firebase and put the Android client configuration in the ignored file `app/google-services.json` before building. Configure [FCM on the server](https://github.com/O123O/qiyan-bot/blob/main/docs/development/client-api-running.md#optional-google-push) separately. Keep the service account key off the phone and out of source control. The push switch requires the configured build, a configured server, notification permission and Google Play services for delivery. Omit the client file or pass `-PwithoutFirebase` to build without push configuration.
+After pairing, enable **Google push alerts** in connection settings on a phone with Google Play services. If you upgrade from a project-specific build, reconnect and enable push again. When the server's Firebase settings change the app clears its previous registration and asks you to opt in again. Older servers without Android settings still support direct notifications and monitoring.
 
 The optimized preview uses the local debug signing key. Reuse the same key for in-place updates. Distribution signing and store publication are separate.
 

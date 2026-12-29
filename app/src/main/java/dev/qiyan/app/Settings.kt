@@ -104,10 +104,7 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                             Text(if (denied) "Open Android settings" else "Enable notifications")
                         }
                     } else {
-                        if (
-                            BuildConfig.PUSH_CONFIGURED &&
-                                (client.pushAvailable || client.push.enabled)
-                        ) {
+                        if (client.push.config != null) {
                             Toggle("Google push alerts", client.push.enabled) {
                                 if (it) client.push.start()
                                 else {
@@ -117,7 +114,7 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                             }
                             Text(
                                 client.push.message.ifEmpty {
-                                    "Google receives a delivery ID, a random event ID and any encrypted preview."
+                                    "Uses this server’s Firebase project. Google receives a delivery ID, a random event ID and any encrypted preview."
                                 },
                                 fontSize = 13.sp,
                                 lineHeight = 19.sp,
@@ -126,6 +123,14 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                             HorizontalDivider(
                                 Modifier.padding(top = 10.dp),
                                 color = colors.outlineVariant,
+                            )
+                        }
+                        if (client.pushAvailable && client.push.config == null) {
+                            Text(
+                                "Google push needs Android configuration on this server. You can still use background monitoring.",
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = colors.onSurfaceVariant,
                             )
                         }
                         if (!alerts.locked) {
