@@ -37,6 +37,11 @@ private fun Context.alertPrefs() = getSharedPreferences("alerts", Context.MODE_P
 
 // The activity and the optional foreground service share one socket and one retry loop.
 class QiYanApp : Application(), ViewModelStoreOwner {
+    override fun onCreate() {
+        super.onCreate()
+        restoreCloud()
+    }
+
     override val viewModelStore = ViewModelStore()
     private var owners = 0
     var current: Client? = null
@@ -218,6 +223,7 @@ class Alerts(private val app: Application) {
                     setProgress(0, 0, true)
                     if (
                         !locked &&
+                            !client.readOnly &&
                             single != null &&
                             single.turn.isNotBlank() &&
                             Build.VERSION.SDK_INT >= 31
@@ -241,6 +247,7 @@ class Alerts(private val app: Application) {
         if (id.isNotBlank()) {
             if (id == cursor) return
             cursor = id
+            if (!markFirst(app, id)) return
         }
         val key = e.getJSONObject("conversation").key()
         val s = sessions.find { it.key == key } ?: return
@@ -262,7 +269,12 @@ class Alerts(private val app: Application) {
                 .apply {
                     setAutoCancel(true)
                     setCategory(Notification.CATEGORY_MESSAGE)
-                    if (!locked && id.isNotEmpty() && Build.VERSION.SDK_INT >= 31)
+                    if (
+                        !locked &&
+                            !Credentials(app).readOnly &&
+                            id.isNotEmpty() &&
+                            Build.VERSION.SDK_INT >= 31
+                    )
                         addAction(action(s, REPLY))
                 }
                 .build()
@@ -373,8 +385,11 @@ class QuickAction : BroadcastReceiver() {
             try {
                 val ok = runCatching {
                     val vault = Credentials(context)
-                    val origin = vault.origin
-                    val token = vault.load() ?: return@thread
+                    val identity = vault.identity() ?: return@thread
+                    val origin = identity.origin
+                    val token =
+                        vault.grant(http, identity)?.takeUnless { it.readOnly }?.token
+                            ?: return@thread
                     if (
                         parts[0] != prefs.getString("epoch", null) ||
                             prefs.getBoolean("lock", false)

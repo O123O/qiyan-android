@@ -15,3 +15,6 @@ local.properties
 key.properties
 **/google-services.json
 captures/
+
+**/*firebase-adminsdk*.json
+**/service-account*.json

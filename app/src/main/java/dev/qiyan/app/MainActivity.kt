@@ -2,16 +2,13 @@ package dev.qiyan.app
 
 import android.content.ClipData
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.activity.viewModels
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.DragInteraction
@@ -20,7 +17,6 @@ import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.*
@@ -36,7 +32,6 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.semantics
@@ -57,7 +52,7 @@ private val colors
     @Composable get() = MaterialTheme.colorScheme
 private val muted
     @Composable get() = colors.onSurfaceVariant
-private const val LOCAL = "android.permission.ACCESS_LOCAL_NETWORK"
+const val LOCAL = "android.permission.ACCESS_LOCAL_NETWORK"
 
 private val LocalMarkdown = staticCompositionLocalOf<Markwon> { error("Missing markdown renderer") }
 
@@ -217,102 +212,6 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun Logo(size: Int) {
     Image(painterResource(R.drawable.qiyan), null, Modifier.size(size.dp).clip(CircleShape))
-}
-
-@Composable
-private fun Setup(client: Client) {
-    var address by remember { mutableStateOf(client.server) }
-    var reveal by remember { mutableStateOf(false) }
-    var secret by remember { mutableStateOf("") }
-    val ctx = LocalContext.current
-    val busy = client.link == Link.Connecting
-    val permission =
-        rememberLauncherForActivityResult(RequestPermission()) {
-            client.login(address, secret)
-        }
-    Column(
-        Modifier.fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 28.dp, vertical = 32.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Logo(84)
-        Spacer(Modifier.height(18.dp))
-        Text("QiYan", fontSize = 36.sp, fontWeight = FontWeight.Bold, color = colors.primary)
-        Text(
-            "Connect to your assistant",
-            fontSize = 17.sp,
-            color = muted,
-            modifier = Modifier.padding(top = 4.dp, bottom = 30.dp),
-        )
-        OutlinedTextField(
-            address,
-            { address = it },
-            Modifier.fillMaxWidth().testTag("server"),
-            singleLine = true,
-            enabled = !busy,
-            leadingIcon = { Glyph(Symbol.Code) },
-            label = { Text("Server address") },
-            placeholder = { Text("https://qiyan.example.org") },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-            shape = RoundedCornerShape(16.dp),
-        )
-        Spacer(Modifier.height(12.dp))
-        OutlinedTextField(
-            secret,
-            { secret = it },
-            Modifier.fillMaxWidth().testTag("token"),
-            singleLine = true,
-            enabled = !busy,
-            label = { Text("Web access token") },
-            visualTransformation =
-                if (reveal) VisualTransformation.None else PasswordVisualTransformation(),
-            leadingIcon = { Icon(Icons.Default.Lock, null, Modifier.size(19.dp)) },
-            trailingIcon = {
-                IconButton(onClick = { reveal = !reveal }) {
-                    Glyph(
-                        if (reveal) Symbol.Hidden else Symbol.Eye,
-                        if (reveal) "Hide token" else "Show token",
-                    )
-                }
-            },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            shape = RoundedCornerShape(16.dp),
-        )
-        Text(
-            if (address.trim().startsWith("http://", true))
-                "HTTP sends your token in clear text. Only connect over a trusted VPN or local tunnel."
-            else "Use your QiYan Web UI address and the token from data/web-token.",
-            Modifier.fillMaxWidth().padding(vertical = 14.dp),
-            fontSize = 14.sp,
-            lineHeight = 20.sp,
-            color = muted,
-        )
-        client.error?.let {
-            Text(it, color = colors.error, modifier = Modifier.padding(bottom = 14.dp))
-        }
-        Button(
-            onClick = {
-                if (
-                    Build.VERSION.SDK_INT >= 37 &&
-                        ctx.checkSelfPermission(LOCAL) != PackageManager.PERMISSION_GRANTED
-                )
-                    permission.launch(LOCAL)
-                else client.login(address, secret)
-            },
-            enabled = !busy,
-            modifier = Modifier.fillMaxWidth().height(54.dp),
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            Text(if (busy) "Connecting…" else "Connect", fontSize = 17.sp)
-            if (!busy) {
-                Spacer(Modifier.width(10.dp))
-                Glyph(Symbol.Arrow, size = 19)
-            }
-        }
-        if (busy) TextButton(onClick = client::forget) { Text("Cancel") }
-    }
 }
 
 @Composable
@@ -706,7 +605,7 @@ private fun Chat(client: Client, s: Session) {
                 IconButton(onClick = client::refresh) {
                     Icon(Icons.Default.Refresh, "Refresh conversation")
                 }
-            if (s.worker)
+            if (s.worker && !client.readOnly)
                 IconButton(enabled = client.online, onClick = { goal = true }) {
                     Glyph(
                         Symbol.Goal,
@@ -715,9 +614,10 @@ private fun Chat(client: Client, s: Session) {
                     )
                 }
             if (
-                s.status == "working" ||
-                    client.rows.lastOrNull()?.state == "streaming" ||
-                    client.status.isNotEmpty()
+                !client.readOnly &&
+                    (s.status == "working" ||
+                        client.rows.lastOrNull()?.state == "streaming" ||
+                        client.status.isNotEmpty())
             )
                 IconButton(enabled = client.online, onClick = { stop = true }) {
                     Glyph(Symbol.Stop, "Stop turn", tint = colors.secondary)
@@ -727,7 +627,7 @@ private fun Chat(client: Client, s: Session) {
         if (s.goal.isNotEmpty())
             Surface(
                 color = colors.secondaryContainer,
-                onClick = { if (client.online) goal = true },
+                onClick = { if (client.online && !client.readOnly) goal = true },
             ) {
                 Row(Modifier.fillMaxWidth().padding(12.dp)) {
                     Glyph(Symbol.Goal, tint = colors.primary, size = 18)
@@ -800,11 +700,18 @@ private fun Chat(client: Client, s: Session) {
                     color = muted,
                 )
             }
-        Composer(client, s) {
-            follow = true
-            client.send()
-            scope.launch { scroll.scrollToItem(0) }
-        }
+        if (client.readOnly)
+            Text(
+                "Read-only device",
+                Modifier.align(Alignment.CenterHorizontally).padding(18.dp),
+                color = muted,
+            )
+        else
+            Composer(client, s) {
+                follow = true
+                client.send()
+                scope.launch { scroll.scrollToItem(0) }
+            }
     }
 }
 
