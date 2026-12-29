@@ -91,7 +91,9 @@ class FlowTest {
         ui.runOnIdle { active.connect() }
         awaitText("Online")
         tap("Connection settings")
-        ui.onNodeWithText("Background monitoring").performClick()
+        ui.onNodeWithText("Rich notifications").performScrollTo().performClick()
+        ui.waitUntil(10000) { active.online && active.alerts.previews }
+        ui.onNodeWithText("Background monitoring").performScrollTo().performClick()
         ui.waitUntil(5000) {
             manager.activeNotifications.any { it.notification.channelId == "monitor" }
         }
@@ -118,6 +120,68 @@ class FlowTest {
             generic.extras.getString(android.app.Notification.EXTRA_TEXT),
         )
         assertFalse(markFirst(context, event))
+        val raw = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        val encoder = java.util.Base64.getUrlEncoder().withoutPadding()
+        stored.installAlertKey(encoder.encodeToString(raw))
+        assertNull(store.getKey(stored.alertAlias(), null).encoded)
+        fun packet(): Map<String, String> {
+            val uuid = java.util.UUID.randomUUID().toString()
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                javax.crypto.Cipher.ENCRYPT_MODE,
+                javax.crypto.spec.SecretKeySpec(raw, "AES"),
+            )
+            cipher.updateAAD("qiyan-alert-v1\n$id\n$uuid".toByteArray())
+            val json =
+                JSONObject()
+                    .put("key", "worker:mobile")
+                    .put("kind", "turn-finished")
+                    .put("preview", "A".repeat(170))
+                    .toString()
+            val box =
+                encoder.encodeToString(cipher.iv + cipher.doFinal(json.padEnd(1152).toByteArray()))
+            return mapOf("box" to box, "event" to uuid)
+        }
+        val alert = packet()
+        assertNull(stored.preview(java.util.UUID.randomUUID().toString(), alert.getValue("box")))
+        showCloudAlert(context, alert)
+        ui.waitUntil(5000) {
+            manager.activeNotifications.any { it.tag == "worker:mobile" && it.id == 55 }
+        }
+        val rich =
+            manager.activeNotifications
+                .first { it.tag == "worker:mobile" && it.id == 55 }
+                .notification
+        assertEquals(
+            "mobile · Task finished",
+            rich.extras.getString(android.app.Notification.EXTRA_TITLE),
+        )
+        assertEquals(
+            "A".repeat(159) + "…",
+            rich.extras.getString(android.app.Notification.EXTRA_TEXT),
+        )
+        assertEquals(
+            "QiYan",
+            rich.publicVersion.extras.getString(android.app.Notification.EXTRA_TITLE),
+        )
+        ui.runOnIdle { active.alerts.lock(true) }
+        showCloudAlert(context, packet())
+        ui.waitUntil(5000) { manager.activeNotifications.none { it.id == 55 && it.tag != null } }
+        assertEquals(
+            "QiYan",
+            manager.activeNotifications
+                .first { it.id == 55 }
+                .notification
+                .extras
+                .getString(android.app.Notification.EXTRA_TITLE),
+        )
+        ui.runOnIdle {
+            active.alerts.lock(false)
+            active.alerts.mute("worker:mobile", true)
+        }
+        showCloudAlert(context, packet())
+        assertFalse(manager.activeNotifications.any { it.id == 55 && it.tag != null })
+        ui.runOnIdle { active.alerts.mute("worker:mobile", false) }
         cloud.edit().clear().apply()
         manager.cancel(55)
         tap("Search")
@@ -140,7 +204,7 @@ class FlowTest {
         val notification =
             manager.activeNotifications.first { it.tag == "worker:mobile" }.notification
         assertEquals(
-            "Task finished",
+            "All done. " + marker,
             notification.extras.getString(android.app.Notification.EXTRA_TEXT),
         )
         if (android.os.Build.VERSION.SDK_INT >= 31) {
@@ -164,7 +228,8 @@ class FlowTest {
             client.upload(client.selected!!, uri, "icon.png")
         }
         ui.waitUntil(12000) { !client.uploading }
-        assertTrue(client.draft.endsWith("-icon.png"))
+        // Read on the UI thread after the upload callback has committed the draft.
+        ui.runOnIdle { assertTrue(client.draft.endsWith("-icon.png")) }
         ui.onNodeWithTag("composer").performTextClearance()
         ui.runOnIdle {
             client.alerts.mute("worker:mobile", true)
@@ -192,7 +257,11 @@ class FlowTest {
         awaitText("Link to QiYan")
         assertNull(Credentials(context).identity())
         assertFalse(store.containsAlias(stored.alias))
-        ui.waitUntil(5000) { admin("list").getJSONArray("devices").length() == 0 }
+        assertFalse(store.containsAlias(stored.alertAlias()))
+        ui.waitUntil(5000) {
+            val devices = admin("list").getJSONArray("devices")
+            (0 until devices.length()).none { devices.getJSONObject(it).getString("id") == id }
+        }
         ui.waitUntil(5000) { manager.activeNotifications.isEmpty() }
     }
 }

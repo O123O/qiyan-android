@@ -79,6 +79,9 @@ class Alerts(private val app: Application) {
     var watching by mutableStateOf(prefs.getBoolean("watch", false))
         private set
 
+    var previews by mutableStateOf(prefs.getBoolean("previews", false))
+        private set
+
     var locked by mutableStateOf(prefs.getBoolean("lock", false))
         private set
 
@@ -128,20 +131,36 @@ class Alerts(private val app: Application) {
         } else app.stopService(intent)
     }
 
+    private fun dismissDetails() {
+        manager.activeNotifications
+            .filter { it.id == ALERT_ID || it.id == CLOUD_ID }
+            .forEach { manager.cancel(it.tag, it.id) }
+    }
+
+    fun previews(value: Boolean) {
+        previews = value
+        prefs.edit { putBoolean("previews", value) }
+        if (!value) {
+            dismissDetails()
+            val vault = Credentials(app)
+            vault.identity()?.let { vault.delete(it.alertAlias()) }
+        }
+    }
+
     fun lock(value: Boolean) {
         locked = value
         prefs.edit { putBoolean("lock", value) }
-        if (value)
-            manager.activeNotifications
-                .filter { it.id == ALERT_ID }
-                .forEach { manager.cancel(it.tag, ALERT_ID) }
+        if (value) dismissDetails()
         service?.refresh()
     }
 
     fun mute(key: String, value: Boolean) {
         muted = if (value) muted + key else muted - key
         prefs.edit { putStringSet("muted", muted) }
-        if (value) manager.cancel(key, ALERT_ID)
+        if (value) {
+            manager.cancel(key, ALERT_ID)
+            manager.cancel(key, CLOUD_ID)
+        }
         service?.refresh()
     }
 
@@ -160,6 +179,7 @@ class Alerts(private val app: Application) {
         watch(false)
         manager.cancelAll()
         prefs.edit { clear() }
+        previews = false
         locked = false
         muted = emptySet()
         quiet = false
@@ -257,15 +277,13 @@ class Alerts(private val app: Application) {
                 (quiet && quietNow(start, end, LocalTime.now().toSecondOfDay() / 60))
         )
             return
-        val message =
-            when (e.optString("kind")) {
-                "turn-finished" -> "Task finished"
-                "turn-failed" -> "Task failed"
-                "blocked" -> "Permission blocked · Tap to review"
-                else -> return
-            }
+        val message = alertStatus(e.optString("kind")) ?: return
+        val hidden = locked || app.getSystemService(KeyguardManager::class.java).isDeviceLocked
+        val title = if (hidden) "QiYan" else s.title
+        val reply = if (!hidden && previews) e.optString("preview") else ""
         val n =
-            base(app, CHANNEL, if (locked) "QiYan" else s.title, message, key)
+            base(app, CHANNEL, title, message, key)
+                .details(app, title, message, reply)
                 .apply {
                     setAutoCancel(true)
                     setCategory(Notification.CATEGORY_MESSAGE)

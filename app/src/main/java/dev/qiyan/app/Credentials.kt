@@ -155,10 +155,12 @@ class Credentials(context: Context) {
     }
 
     fun clear() {
-        val alias = identity()?.alias
+        val linked = identity()
+        val alias = linked?.alias
         val old = legacy
         prefs.edit { clear() }
         if (alias != null) delete(alias)
+        if (linked != null) delete(linked.alertAlias())
         if (old) delete("connection")
     }
 
