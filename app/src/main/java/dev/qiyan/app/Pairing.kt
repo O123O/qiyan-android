@@ -33,7 +33,14 @@ fun Setup(client: Client) {
             onDismissRequest = { screen.pendingInvite = null },
             title = { Text("Link this phone?") },
             text = {
-                Text("Confirm this is your QiYan server before continuing.\n\n" + invite.origin)
+                Text(
+                    (if (invite.certificate == null)
+                        "Confirm this is your QiYan server before continuing."
+                    else
+                        "This code includes a private server certificate. Only continue if you got the code directly from your own computer.") +
+                        "\n\n" +
+                        invite.origin
+                )
             },
             confirmButton = {
                 TextButton(

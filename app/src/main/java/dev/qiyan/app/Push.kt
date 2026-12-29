@@ -269,12 +269,13 @@ private fun registered(context: Context, route: String, fid: String, attempt: St
     val update = app.pushUpdate(route, identity) ?: return
     registrationWorker.execute {
         runCatching {
+            val paired = registrationHttp.withCertificate(identity.certificate)
             update.refreshOffline(
                 current = {
                     if (app.client(route)?.online == true) null else app.pushUpdate(route, identity)
                 },
-                authenticate = { vault.grant(registrationHttp, identity) },
-                send = { update.publish(app, identity, registrationHttp, it) },
+                authenticate = { vault.grant(paired, identity) },
+                send = { update.publish(app, identity, paired, it) },
             )
         }
     }

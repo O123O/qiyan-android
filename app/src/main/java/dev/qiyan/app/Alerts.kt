@@ -496,8 +496,9 @@ class QuickAction : BroadcastReceiver() {
                     val vault = Credentials(context, route)
                     val identity = vault.identity() ?: return@thread
                     val origin = identity.origin
+                    val paired = http.withCertificate(identity.certificate)
                     val token =
-                        vault.grant(http, identity)?.takeUnless { it.readOnly }?.token
+                        vault.grant(paired, identity)?.takeUnless { it.readOnly }?.token
                             ?: return@thread
                     if (parts[0] != prefs.getString("epoch", null) || context.hosts.locked)
                         return@thread
@@ -507,7 +508,7 @@ class QuickAction : BroadcastReceiver() {
                             .header("Authorization", "Bearer " + token)
                             .post(body.toString().toRequestBody("application/json".toMediaType()))
                             .build()
-                    http.newCall(request).execute().use {
+                    paired.newCall(request).execute().use {
                         it.isSuccessful && JSONObject(it.body!!.string()).optBoolean("ok")
                     }
                 }

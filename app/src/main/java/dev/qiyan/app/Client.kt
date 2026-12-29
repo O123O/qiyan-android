@@ -33,7 +33,7 @@ class Client(private val app: QiYanApp, val route: String) {
     private var pushUpdating = false
     private var pushAgain = false
     private val vault = Credentials(app, route)
-    private val http =
+    private val baseHttp =
         OkHttpClient.Builder()
             .followRedirects(false)
             .followSslRedirects(false)
@@ -44,6 +44,7 @@ class Client(private val app: QiYanApp, val route: String) {
             .pingInterval(30, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .build()
+    @Volatile private var http = baseHttp
     private var socket: WebSocket? = null
     private var reconnect: Job? = null
     private var rendering: Job? = null
@@ -131,6 +132,7 @@ class Client(private val app: QiYanApp, val route: String) {
         val alias = "qiyan-" + UUID.randomUUID()
         authentication = clientScope.launch {
             try {
+                http = withContext(Dispatchers.IO) { baseHttp.withCertificate(invite.certificate) }
                 val (identity, code) =
                     withContext(Dispatchers.IO) { vault.claim(http, invite, alias) }
                 fingerprint = code
@@ -239,6 +241,11 @@ class Client(private val app: QiYanApp, val route: String) {
         val identity = vault.identity() ?: return forget()
         authentication = clientScope.launch {
             try {
+                if (identity.certificate != null && http === baseHttp)
+                    http =
+                        withContext(Dispatchers.IO) {
+                            baseHttp.withCertificate(identity.certificate)
+                        }
                 val grant =
                     withContext(Dispatchers.IO) { vault.grant(http, identity) }
                         ?: throw AccessDenied()
@@ -247,7 +254,14 @@ class Client(private val app: QiYanApp, val route: String) {
                 throw e
             } catch (_: AccessDenied) {
                 reject("Device access has ended. Pair again in Linked devices.")
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                if (
+                    identity.certificate != null &&
+                        (e is javax.net.ssl.SSLException ||
+                            e is java.security.cert.CertificateException)
+                )
+                    error =
+                        "Could not verify this server. Check its hostname and certificate before pairing again."
                 retry()
             }
         }

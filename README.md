@@ -22,6 +22,8 @@ For optional background push, the operator can [configure Firebase on the server
 
 ## Connect
 
+For a private Wi-Fi or VPN hostname with a self-signed certificate, see [private HTTPS pairing](docs/private-https.md) for Android 0.7.2 and later. The usual Web UI QR code works with Android-trusted HTTPS.
+
 1. Run a [QiYan server 1.12.0 or later](https://github.com/O123O/qiyan-bot/blob/main/docs/android.md). Sign into the Web UI at an HTTPS origin the phone can reach. Keep the listener private. Upgrading from 0.2 clears the app's saved Web UI token on launch. Pair again using the new server.
 2. In the Web UI open **Linked devices** and choose **Link a phone**. In the app tap **Scan QR code** or use **Enter pairing code** with the copied invitation. It expires after 60 seconds. Confirm the server address. Allow access to local addresses on Android 17 when needed.
 3. Compare the code on both screens. If it matches, choose **Read only** or **Chat & worker controls** in the browser and approve within two minutes. Control access lets the phone instruct agents, upload files, preview project files and recent uploads, change goals and interrupt work.

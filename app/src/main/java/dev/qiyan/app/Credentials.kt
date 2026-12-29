@@ -15,13 +15,14 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 
-data class Invitation(val origin: String, val code: String)
+data class Invitation(val origin: String, val code: String, val certificate: String? = null)
 
 fun invitation(text: String): Invitation? {
-    val p = text.trim().split('|')
+    if (text.length > 4800) return null
+    val p = text.trim().split('|', limit = 5)
+    val pinned = p.size == 4 && p[0] == "qiyan-pair-v2"
     if (
-        p.size != 3 ||
-            p[0] != "qiyan-pair-v1" ||
+        (!pinned && (p.size != 3 || p[0] != "qiyan-pair-v1")) ||
             p[1].length > 512 ||
             !p[2].matches(Regex("[a-zA-Z0-9_-]{43}"))
     )
@@ -33,12 +34,20 @@ fun invitation(text: String): Invitation? {
                 Regex("""http://(127\.0\.0\.1|localhost|\[::1])(:\d+)?""").matches(origin))
     )
         return null
-    return Invitation(origin, p[2])
+    if (!pinned) return Invitation(origin, p[2])
+    if (!origin.startsWith("https://")) return null
+    if (runCatching { localCertificate(p[3]) }.isFailure) return null
+    return Invitation(origin, p[2], p[3])
 }
 
 class AccessDenied : IOException()
 
-data class Identity(val origin: String, val id: String, val alias: String)
+data class Identity(
+    val origin: String,
+    val id: String,
+    val alias: String,
+    val certificate: String? = null,
+)
 
 data class Grant(
     val token: String,
@@ -95,7 +104,7 @@ class Credentials(context: Context, route: String = context.hosts.active()) {
     fun identity(): Identity? {
         val id = prefs.getString("device", null) ?: return null
         val alias = prefs.getString("alias", null) ?: return null
-        return Identity(origin, id, alias)
+        return Identity(origin, id, alias, prefs.getString("certificate", null))
     }
 
     fun claim(http: OkHttpClient, invite: Invitation, alias: String): Pair<Identity, String> {
@@ -125,7 +134,7 @@ class Credentials(context: Context, route: String = context.hosts.active()) {
                 .put("signature", proof(alias, "qiyan-link-v1\n${invite.origin}\n${invite.code}"))
         val id = request(http, invite.origin, "claim", body).getString("id")
         require(UUID.fromString(id).toString() == id)
-        return Identity(invite.origin, id, alias) to fingerprint
+        return Identity(invite.origin, id, alias, invite.certificate) to fingerprint
     }
 
     // Null means that the owner has not yet confirmed this phone in the Web UI.
@@ -154,6 +163,7 @@ class Credentials(context: Context, route: String = context.hosts.active()) {
         prefs.edit {
             clear()
             putString("origin", identity.origin)
+            putString("certificate", identity.certificate)
             putString("device", identity.id)
             putString("alias", identity.alias)
             putBoolean("read", grant.readOnly)
