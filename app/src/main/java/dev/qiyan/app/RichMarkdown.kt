@@ -25,6 +25,7 @@ import com.hrm.latex.renderer.export.rememberLatexExporter
 import com.hrm.latex.renderer.measure.rememberLatexMeasurer
 import com.hrm.latex.renderer.model.LatexConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -33,6 +34,7 @@ internal fun Markdown(body: String, open: ((Destination) -> Unit)? = null) {
     for ((index, part) in parts.withIndex()) {
         if (index != 0) Spacer(Modifier.height(10.dp))
         when (part) {
+            is Block.Source -> SourceText(part.text)
             is Block.Prose -> Paragraph(part.text, open)
             is Block.Code ->
                 Box(
@@ -173,6 +175,7 @@ internal fun inlineLayout(text: String, tokens: List<Formula>, dark: Boolean): I
         val images =
             withContext(Dispatchers.Default) {
                 tokens.mapNotNull { formula ->
+                    ensureActive()
                     val config = LatexConfig(fontSize = 16.sp)
                     val dimensions =
                         measurer.measure(formula.text, config, dark) ?: return@mapNotNull null

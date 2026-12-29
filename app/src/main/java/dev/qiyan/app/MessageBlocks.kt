@@ -1,6 +1,8 @@
 package dev.qiyan.app
 
 internal sealed interface Block {
+    data class Source(val text: String) : Block
+
     data class Prose(val text: String) : Block
 
     data class Code(val source: String) : Block
@@ -11,7 +13,12 @@ internal sealed interface Block {
 }
 
 private val embeddedDisplay =
-    Regex("""`[^`\n]*`|(?<!\\)\$\$([^\n]{1,2048}?)\$\$|\\\[([^\n]{1,2048}?)\\]""")
+    Regex(
+        """(?m)^(?: {4}|\t)[^\n]*|\]\([^\n)\]]*\)|`[^`\n]*`|(?<!\\)\$\$([^\n]{1,2048}?)\$\$|\\\[([^\n]{1,2048}?)\\]"""
+    )
+
+private fun String.fence() = trimStart().let { it.startsWith("```") || it.startsWith("~~~") }
+
 private val delimiter = Regex(":?-+:?")
 private val pipes = Regex("""(?<!\\)\|""")
 
@@ -22,14 +29,43 @@ private fun cells(line: String): List<String> =
 
 // Keep the original message for selection and copying. Only separate the blocks
 // that require their own horizontal scroll position from ordinary Markdown.
+// A lazily loaded message can still create an entire table or many math canvases in
+// one frame. Bound the aggregate work, including mixed Markdown in individual cells.
+private val deepQuote = Regex("""(?:>\s*){25}""")
+
 internal fun blocks(body: String): List<Block> {
+    fun source() = listOf(Block.Source(body))
+    if (body.length > 65536 || deepQuote.containsMatchIn(body)) return source()
+    val parts = splitBlocks(body)
+    var cells = 0
+    var math = 0
+    for (part in parts) {
+        when (part) {
+            is Block.Source,
+            is Block.Code -> Unit
+            is Block.Prose -> math += inlineFormulas(part.text).size
+            is Block.Equation -> math++
+            is Block.Table -> {
+                cells += part.rows.size * part.rows.first().size
+                if (cells > 400) return source()
+                for (row in part.rows) for (cell in row) {
+                    math += inlineFormulas(cell).size
+                    if (math > 24) return source()
+                }
+            }
+        }
+        if (math > 24) return source()
+    }
+    return parts
+}
+
+private fun splitBlocks(body: String): List<Block> {
     if (
-        body.length > 65536 ||
-            !(body.contains('|') ||
-                body.contains("```") ||
-                body.contains("~~~") ||
-                body.contains("$$") ||
-                body.contains("\\["))
+        !(body.contains('|') ||
+            body.contains("```") ||
+            body.contains("~~~") ||
+            body.contains("$$") ||
+            body.contains("\\["))
     )
         return listOf(Block.Prose(body))
     val lines = body.lines()
@@ -73,10 +109,13 @@ internal fun blocks(body: String): List<Block> {
             if (line.length == 2 || !line.endsWith(end)) {
                 last++
                 while (
-                    last < lines.size && last - i < 100 && !lines[last].trimEnd().endsWith(end)
+                    last < lines.size &&
+                        last - i < 100 &&
+                        !lines[last].fence() &&
+                        !lines[last].trimEnd().endsWith(end)
                 ) last++
             }
-            if (last < lines.size && lines[last].trimEnd().endsWith(end)) {
+            if (last < lines.size && !lines[last].fence() && lines[last].trimEnd().endsWith(end)) {
                 flush()
                 val formula =
                     lines.subList(i, last + 1).joinToString("\n").trim().drop(2).dropLast(2).trim()
@@ -97,13 +136,12 @@ internal fun blocks(body: String): List<Block> {
                 val start = i
                 val rows = mutableListOf(cells(line))
                 i += 2
-                while (
-                    i < lines.size && '|' in lines[i] && !lines[i].trimStart().startsWith("```")
-                ) {
+                while (i < lines.size && '|' in lines[i] && !lines[i].fence()) {
                     if (rows.size * divider.size <= 400) rows.add(cells(lines[i]))
                     i++
                 }
-                if (rows.size * divider.size > 400 || rows.any { it.size > divider.size })
+                if (rows.size * divider.size > 400) return listOf(Block.Source(body))
+                if (rows.any { it.size > divider.size })
                     parts.add(Block.Code(lines.subList(start, i).joinToString("\n")))
                 else parts.add(Block.Table(rows))
                 from = i
@@ -121,7 +159,7 @@ internal data class Formula(val range: IntRange, val text: String)
 
 private val inlineTokens =
     Regex(
-        """`[^`\n]*`|\\\$|\\\(([^\n]{1,512}?)\\\)|(?<!\$)\$(?![\s$])([^$\n]{1,512}?)(?<!\s)\$(?![\d$])"""
+        """(?m)^(?: {4}|\t)[^\n]*|\]\([^\n)\]]*\)|`[^`\n]*`|\\\$|\\\(([^\n]{1,512}?)\\\)|(?<!\$)\$(?![\s$])([^$\n]{1,512}?)(?<!\s)\$(?![\d$])"""
     )
 
 internal fun inlineFormulas(text: String): List<Formula> {
@@ -144,7 +182,16 @@ private val unsupported =
 internal fun renderable(tex: String): Boolean {
     if (tex.isBlank() || tex.length > 2048 || unsupported.containsMatchIn(tex)) return false
     var depth = 0
+    var escaped = false
     for (ch in tex) {
+        if (escaped) {
+            escaped = false
+            continue
+        }
+        if (ch == '\\') {
+            escaped = true
+            continue
+        }
         if (ch == '{') depth++ else if (ch == '}') depth--
         if (depth !in 0..24) return false
     }

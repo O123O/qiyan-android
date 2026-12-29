@@ -38,4 +38,24 @@ class MessageBlocksTest {
         assertEquals(listOf("A", "B|C"), (parts[1] as Block.Table).rows[1])
         assertEquals(listOf(Block.Prose("one | two")), blocks("one | two"))
     }
+
+    @Test
+    fun excessiveWorkFallsBackToSource() {
+        val table = "| A | B |\n|---|---|\n" + "| x | y |\n".repeat(90) + "\n"
+        for (text in
+            listOf(
+                table.repeat(3),
+                "| X |\n|---|\n" + "|\$x\$|\n".repeat(40),
+                "> ".repeat(90) + "x",
+                "x".repeat(65537),
+            )) assertEquals(listOf(Block.Source(text)), blocks(text))
+    }
+
+    @Test
+    fun linksAndCodeStayLiteral() {
+        assertTrue(inlineFormulas("[doc](https://example.org/foo/\$id\$/test)").isEmpty())
+        assertTrue(inlineFormulas("    echo \$HOME:\$PATH").isEmpty())
+        assertTrue(renderable("\\left\\{x \\mid x>0 \\right."))
+        assertTrue(blocks("\$\$\n```text\n\$\$\n```").any { it is Block.Code })
+    }
 }

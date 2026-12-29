@@ -21,7 +21,7 @@ internal sealed interface FileResult {
     ) : FileResult
 }
 
-private fun decodeImage(bytes: ByteArray, thumbnail: Boolean): Bitmap? {
+internal fun decodeImage(bytes: ByteArray, thumbnail: Boolean): Bitmap? {
     val opts =
         BitmapFactory.Options().apply {
             inJustDecodeBounds = true
@@ -43,8 +43,8 @@ private fun decodeImage(bytes: ByteArray, thumbnail: Boolean): Bitmap? {
     return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
 }
 
-private fun readPreview(response: Response, thumbnail: Boolean): FileResult {
-    if (!response.isSuccessful)
+internal fun readPreview(response: Response, thumbnail: Boolean, raw: Boolean): FileResult {
+    if (response.code != 200 || response.header("Content-Range") != null)
         return FileResult.Failed(
             when (response.code) {
                 401,
@@ -57,14 +57,32 @@ private fun readPreview(response: Response, thumbnail: Boolean): FileResult {
             }
         )
     val source = response.body!!.source()
-    check(!source.request(6L * 1024 * 1024 + 1))
-    val data = JSONObject(source.readUtf8())
-    val kind = data.getString("kind")
+    val data =
+        if (raw) null
+        else {
+            check(!source.request(6L * 1024 * 1024 + 1))
+            JSONObject(source.readUtf8())
+        }
+    val kind = data?.getString("kind") ?: checkNotNull(response.header("X-QiYan-Kind"))
     check(kind in setOf("text", "image", "pdf", "file") && (!thumbnail || kind == "image"))
-    val content = data.getString("content")
+    val truncated =
+        data?.getBoolean("truncated")
+            ?: when (response.header("X-QiYan-Truncated")) {
+                "1" -> true
+                "0" -> false
+                else -> error("Invalid preview headers")
+            }
+    check(!truncated || kind == "text")
+    val limit = if (kind == "text") 128 * 1024 else 4 * 1024 * 1024
     val bytes =
-        if (kind == "text") content.toByteArray() else Base64.decode(content, Base64.DEFAULT)
-    check(bytes.size <= if (kind == "text") 128 * 1024 else 4 * 1024 * 1024)
+        if (data == null) {
+            check(!source.request(limit + 1L))
+            source.readByteArray()
+        } else {
+            val content = data.getString("content")
+            if (kind == "text") content.toByteArray() else Base64.decode(content, Base64.DEFAULT)
+        }
+    check(bytes.size <= limit)
     val image =
         if (kind == "image")
             decodeImage(bytes, thumbnail)
@@ -73,12 +91,12 @@ private fun readPreview(response: Response, thumbnail: Boolean): FileResult {
     return FileResult.Ready(
         kind,
         if (thumbnail) byteArrayOf() else bytes,
-        data.getBoolean("truncated"),
+        truncated,
         image,
     )
 }
 
-internal suspend fun Call.readFile(thumbnail: Boolean): FileResult =
+internal suspend fun Call.readFile(thumbnail: Boolean, raw: Boolean): FileResult =
     suspendCancellableCoroutine { cont ->
         cont.invokeOnCancellation { cancel() }
         val unavailable =
@@ -92,7 +110,7 @@ internal suspend fun Call.readFile(thumbnail: Boolean): FileResult =
                 override fun onResponse(call: Call, response: Response) {
                     val result =
                         try {
-                            response.use { readPreview(it, thumbnail) }
+                            response.use { readPreview(it, thumbnail, raw) }
                         } catch (_: Exception) {
                             unavailable
                         }
