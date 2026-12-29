@@ -14,7 +14,7 @@ The same APK works with every compatible QiYan server. You can pair without a Go
 
 ## Install
 
-[Download the signed APK and its checksum](https://github.com/O123O/qiyan-android/releases/tag/v0.7.4). Verify the download with `sha256sum -c QiYan-0.7.4.apk.sha256` from the directory containing both files. To verify the signing certificate, run `apksigner verify --print-certs QiYan-0.7.4.apk` and compare its SHA-256 fingerprint with the release notes.
+[Download the signed APK and its checksum](https://github.com/O123O/qiyan-android/releases/tag/v0.7.5). Verify the download with `sha256sum -c QiYan-0.7.5.apk.sha256` from the directory containing both files. To verify the signing certificate, run `apksigner verify --print-certs QiYan-0.7.5.apk` and compare its SHA-256 fingerprint with the release notes.
 
 **Switching from a locally signed preview** requires uninstalling it first. That clears local settings and pairings. Confirm you can open each server's Web UI, revoke the old pairing and pair again after installation. Keep using the same signing key for future in-place updates.
 
@@ -27,10 +27,10 @@ For private Wi-Fi or VPN access, QiYan 1.13.0 and later includes a [phone-only H
 1. Run a [QiYan server 1.12.0 or later](https://github.com/O123O/qiyan-bot/blob/main/docs/android.md). Sign into the Web UI at an HTTPS origin the phone can reach. Keep the listener private. Upgrading from 0.2 clears the app's saved Web UI token on launch. Pair again using the new server.
 2. In the Web UI open **Linked devices** and choose **Link a phone**. In the app tap **Scan QR code** or use **Enter pairing code** with the copied invitation. It expires after 60 seconds. Confirm the server address. Allow access to local addresses on Android 17 when needed.
 3. Compare the code on both screens. If it matches, choose **Read only** or **Chat & worker controls** in the browser and approve within two minutes. Control access lets the phone instruct agents, upload files, preview project files and recent uploads, change goals and interrupt work.
-4. Choose a name and color for this server or keep the defaults. Open QiYan for assistant chat or select a project session. Use `@nickname message` from the assistant to address a worker. The target button controls project goals. The square stops current work. Trace appears for Cursor and Pi sessions.
+4. Choose a name and color for this server or keep the defaults. Open QiYan for assistant chat or select a project session. Use `@nickname message` from the assistant to address a worker. The target button controls project goals. The session card and chat show the goal status separately from worker activity. Blue means active, green means completed, red means blocked and amber marks a paused, pending or limited goal. The square stops current work. Trace appears for Cursor and Pi sessions.
 5. Use **Linked devices** to revoke one phone or all phones. Access expires after 90 days without signing in. **Disconnect** in the app removes local keys and tries to unlink the device on the server. Revoke it in the browser if the phone was offline.
 
-For a pinned `.local` Wi-Fi server, Android 0.7.4 remembers the last verified IPv4 address for that pairing on the same network. A fresh lookup is needed for the first connection after updating, after a reboot or when joining another network. If **DNS failed** appears, check that the server advertises the paired hostname and that the Wi-Fi network allows multicast.
+For a pinned `.local` Wi-Fi server, Android 0.7.4 and later remember the last verified IPv4 address for that pairing on the same network. A fresh lookup is needed for the first connection after updating, after a reboot or when joining another network. If **DNS failed** appears, check that the server advertises the paired hostname and that the Wi-Fi network allows multicast.
 
 For USB development, keep the server on loopback and run `adb reverse tcp:9520 tcp:9520`. Open `http://127.0.0.1:9520` in the browser and pair as above. Substitute the actual listener port if necessary. Plain HTTP is limited to loopback.
 

@@ -20,6 +20,9 @@ import java.util.Date
 
 enum class Symbol {
     Goal,
+    Completed,
+    Blocked,
+    Paused,
     Up,
     Settings,
     Chat,
@@ -52,6 +55,23 @@ fun Glyph(
                     circle(9f)
                     circle(5f)
                     drawCircle(tint, 1.6f, Offset(12f, 12f))
+                }
+                Symbol.Completed -> {
+                    circle(9f)
+                    shape {
+                        moveTo(7.5f, 12f)
+                        lineTo(10.5f, 15f)
+                        lineTo(16.5f, 9f)
+                    }
+                }
+                Symbol.Blocked -> {
+                    circle(9f)
+                    line(6f, 6f, 18f, 18f)
+                }
+                Symbol.Paused -> {
+                    circle(9f)
+                    line(10f, 8.5f, 10f, 15.5f)
+                    line(14f, 8.5f, 14f, 15.5f)
                 }
                 Symbol.Up -> {
                     line(12f, 20f, 12f, 4f)

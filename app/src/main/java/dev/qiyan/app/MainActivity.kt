@@ -531,20 +531,7 @@ private fun Conversations(client: Client) {
                                 }
                                 StatusPill(session.status)
                             }
-                            if (session.goal.isNotBlank())
-                                Row(
-                                    Modifier.padding(top = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Glyph(Symbol.Goal, tint = colors.secondary, size = 16)
-                                    Text(
-                                        session.goal,
-                                        Modifier.padding(start = 8.dp),
-                                        fontSize = 14.sp,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                            GoalSummary(session, Modifier.padding(top = 14.dp))
                             if (session.project.isNotBlank())
                                 Row(
                                     Modifier.padding(top = 12.dp),
@@ -582,64 +569,16 @@ private fun Conversations(client: Client) {
 }
 
 @Composable
-private fun GoalDialog(client: Client, s: Session, close: () -> Unit) {
-    var text by remember { mutableStateOf(s.goal) }
-    AlertDialog(
-        onDismissRequest = close,
-        title = { Text("Project goal") },
-        text = {
-            Column {
-                OutlinedTextField(
-                    text,
-                    { text = it },
-                    Modifier.testTag("objective"),
-                    label = { Text("Objective") },
-                    minLines = 3,
-                )
-                if (s.goal.isNotEmpty()) {
-                    val paused = s.goalStatus == "paused"
-                    TextButton(
-                        onClick = {
-                            client.goal(s, if (paused) "resume" else "pause")
-                            close()
-                        }
-                    ) {
-                        Text(if (paused) "Resume" else "Pause")
-                    }
-                    TextButton(
-                        onClick = {
-                            client.goal(s, "cancel")
-                            close()
-                        }
-                    ) {
-                        Text("Cancel goal", color = colors.error)
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = text.isNotBlank() && text.length <= 16000,
-                onClick = {
-                    client.goal(s, "set", text)
-                    close()
-                },
-            ) {
-                Text("Set goal")
-            }
-        },
-        dismissButton = { TextButton(onClick = close) { Text("Close") } },
-    )
-}
-
-@Composable
 private fun Chat(client: Client, s: Session) {
     BackHandler { client.select(null) }
     val viewer = remember(client, s.key, s.mapping, client.readOnly) { Viewer(client, s) }
     FileActions(viewer, s)
     var goal by remember { mutableStateOf(false) }
     var stop by remember(s.turn) { mutableStateOf(false) }
-    if (goal) GoalDialog(client, s) { goal = false }
+    if (goal) GoalDialog(s, close = { goal = false }) { action, objective ->
+        client.goal(s, action, objective)
+        goal = false
+    }
     if (stop && !client.readOnly && client.online)
         AlertDialog(
             onDismissRequest = { stop = false },
@@ -729,7 +668,7 @@ private fun Chat(client: Client, s: Session) {
                     Glyph(
                         Symbol.Goal,
                         "Goal",
-                        tint = if (s.goal.isEmpty()) muted else colors.secondary,
+                        tint = if (s.goal.isBlank()) muted else s.goalState.tint,
                     )
                 }
             if (!client.readOnly && s.turn.isNotBlank())
@@ -738,21 +677,13 @@ private fun Chat(client: Client, s: Session) {
                 }
         }
         HorizontalDivider(color = colors.outlineVariant)
-        if (s.goal.isNotEmpty())
+        if (s.goal.isNotBlank())
             Surface(
-                color = colors.secondaryContainer,
-                onClick = { if (client.online && !client.readOnly) goal = true },
+                color = s.goalState.tint.copy(alpha = .09f),
+                enabled = client.online && !client.readOnly,
+                onClick = { goal = true },
             ) {
-                Row(Modifier.fillMaxWidth().padding(12.dp)) {
-                    Glyph(Symbol.Goal, tint = colors.primary, size = 18)
-                    Text(
-                        s.goal,
-                        Modifier.padding(start = 10.dp),
-                        fontSize = 13.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                GoalSummary(s, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp))
             }
         Box(Modifier.weight(1f).fillMaxWidth().background(colors.surfaceContainer)) {
             if (client.rows.isEmpty()) {
