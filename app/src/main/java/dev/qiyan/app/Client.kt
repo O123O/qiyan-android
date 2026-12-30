@@ -333,6 +333,8 @@ class Client(private val app: QiYanApp, val route: String) {
     }
 
     private var previewBytes = false
+    internal var previewStream by mutableStateOf(false)
+        private set
     var supportsPresence by mutableStateOf(false)
         private set
 
@@ -536,6 +538,7 @@ class Client(private val app: QiYanApp, val route: String) {
                     return
                 }
                 previewBytes = e.optBoolean("previewBytes")
+                previewStream = previewBytes && e.optBoolean("previewStream")
                 supportsPresence = e.optBoolean("presence")
                 alerts.connected()
                 if (pushAvailable && (push.enabled || push.needsRemoval())) syncPush()
@@ -781,7 +784,9 @@ class Client(private val app: QiYanApp, val route: String) {
         session: Session,
         path: String,
         thumbnail: Boolean,
-        completeHtml: Boolean = false,
+        complete: Boolean = false,
+        saveOnly: Boolean = false,
+        progress: (Float) -> Unit = {},
     ): FileResult {
         val current = generation
         fun valid() =
@@ -793,12 +798,20 @@ class Client(private val app: QiYanApp, val route: String) {
         if (!online || !valid()) return ended
         val endpoint = "/api/v1/conversations/${session.key}/preview"
         val bytes = previewBytes
+        val stream = previewStream && !thumbnail && (saveOnly || complete || Destination.File(path).isBinary)
         val request =
             if (bytes) {
-                val download = if (completeHtml) "&download=1" else ""
+                val download =
+                    when {
+                        stream && saveOnly -> "&download=1&stream=1&save=1"
+                        stream -> "&download=1&stream=1"
+                        complete || saveOnly -> "&download=1"
+                        else -> ""
+                    }
                 request(
                         "$endpoint?path=${Uri.encode(path)}&mappingId=${Uri.encode(session.mapping)}$download"
                     )
+                    .apply { if (stream) header("Accept-Encoding", "identity") }
                     .build()
             } else {
                 // Negotiate once on connection. Never retry a denied read on another route.
@@ -807,8 +820,11 @@ class Client(private val app: QiYanApp, val route: String) {
                     .post(body.toString().toRequestBody("application/json".toMediaType()))
                     .build()
             }
-        val result = http.newCall(request).readFile(thumbnail, bytes)
-        return if (valid()) result else ended
+        val directory = if (stream) app.downloadCache() else null
+        val result = http.newCall(request).readFile(thumbnail, bytes, directory, saveOnly, progress)
+        if (valid()) return result
+        (result as? FileResult.Ready)?.discard()
+        return ended
     }
 
     internal fun paste(session: Session, uri: Uri, grant: Any) {

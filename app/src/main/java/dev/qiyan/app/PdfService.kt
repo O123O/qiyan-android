@@ -63,7 +63,7 @@ class PdfService : Service() {
     }
 }
 
-internal suspend fun Context.withPdf(bytes: ByteArray, display: suspend (IPdfPages, Int) -> Unit) {
+internal suspend fun Context.withPdf(content: FileResult.Ready, display: suspend (IPdfPages, Int) -> Unit) {
     val ready = CompletableDeferred<IPdfPages>()
     val connection =
         object : ServiceConnection {
@@ -80,15 +80,14 @@ internal suspend fun Context.withPdf(bytes: ByteArray, display: suspend (IPdfPag
         val pages = withTimeoutOrNull(8000) { ready.await() } ?: error("Viewer unavailable")
         val count =
             withContext(Dispatchers.IO) {
-                val file = File.createTempFile("qiyan-pdf-", ".tmp", cacheDir)
+                val file = content.file ?: File.createTempFile("qiyan-pdf-", ".tmp", cacheDir)
                 try {
-                    file.writeBytes(bytes)
+                    if (content.file == null) file.writeBytes(content.bytes)
                     ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {
-                        file.delete()
                         pages.openDocument(it)
                     }
                 } finally {
-                    file.delete()
+                    if (content.file == null) file.delete()
                 }
             }
         check(count > 0)

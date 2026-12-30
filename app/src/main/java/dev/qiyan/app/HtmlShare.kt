@@ -43,7 +43,7 @@ internal fun Context.cleanHtmlShares() {
 // Only the selected app receives a temporary read grant to one complete document.
 // Keep server addresses, project paths and authorization headers out of the intent.
 @Synchronized
-internal fun Context.htmlIntent(bytes: ByteArray): Intent {
+internal fun Context.htmlIntent(bytes: ByteArray, downloaded: File? = null): Intent {
     val directory = htmlCache().apply { mkdirs() }
     val now = System.currentTimeMillis()
     directory.listFiles()?.sortedByDescending { it.lastModified() }?.forEachIndexed { i, old ->
@@ -52,7 +52,11 @@ internal fun Context.htmlIntent(bytes: ByteArray): Intent {
     }
     val file = File.createTempFile("report-", ".html", directory)
     try {
-        file.writeBytes(bytes)
+        if (downloaded == null) file.writeBytes(bytes)
+        else {
+            check(downloaded.renameTo(file))
+            check(file.setLastModified(now))
+        }
         val uri = FileProvider.getUriForFile(this, "$packageName.html", file)
         expire(file)
         return Intent(Intent.ACTION_VIEW)
@@ -62,6 +66,11 @@ internal fun Context.htmlIntent(bytes: ByteArray): Intent {
         file.delete()
         throw e
     }
+}
+
+internal fun Context.discardHtml(intent: Intent) {
+    val name = intent.data?.lastPathSegment ?: return
+    if (name.startsWith("report-") && '/' !in name) File(htmlCache(), name).delete()
 }
 
 internal fun Context.openHtml(intent: Intent) {

@@ -29,7 +29,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun Markdown(body: String, open: ((Destination) -> Unit)? = null) {
+internal fun Markdown(body: String, open: MessageLinks? = null) {
     val parts = remember(body) { blocks(body) }
     for ((index, part) in parts.withIndex()) {
         if (index != 0) Spacer(Modifier.height(10.dp))
@@ -65,7 +65,7 @@ internal fun Markdown(body: String, open: ((Destination) -> Unit)? = null) {
 }
 
 @Composable
-private fun DataTable(rows: List<List<String>>, open: ((Destination) -> Unit)?) {
+private fun DataTable(rows: List<List<String>>, open: MessageLinks?) {
     val colors = MaterialTheme.colorScheme
     val widths =
         remember(rows) {

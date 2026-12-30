@@ -149,7 +149,7 @@ class FlowTest {
         awaitText("Link to QiYan")
     }
 
-    private fun tapLink(label: String) {
+    private fun tapLink(label: String, hold: Boolean = false) {
         ui.waitForIdle()
         val inst = InstrumentationRegistry.getInstrumentation()
         val root = ui.activity.window.decorView
@@ -205,6 +205,8 @@ class FlowTest {
             event.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
             inst.sendPointerSync(event)
             event.recycle()
+            if (hold && action == android.view.MotionEvent.ACTION_DOWN)
+                android.os.SystemClock.sleep(android.view.ViewConfiguration.getLongPressTimeout() + 180L)
         }
     }
 
@@ -301,15 +303,19 @@ class FlowTest {
         pair("control")
         ui.onNodeWithText("mobile").performClick()
         awaitText("Trace")
-        fun open(path: String) {
+        val screen = ui.activity.screen
+        fun open(path: String, disconnectBeforePreview: Boolean = false) {
             tap("Preview file")
             ui.onNodeWithTag("file-path").performTextReplacement(path)
+            if (disconnectBeforePreview) ui.runOnIdle { screen.stop() }
             ui.onNodeWithText("Preview")
                 .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
         }
         ui.onNodeWithTag("composer").performTextInput("Read Notes.md or [the guide](Notes.md)")
         tap("Send")
-        tapLink("Notes.md")
+        tapLink("Notes.md", hold = true)
+        awaitText("Download")
+        ui.onNodeWithText("Open").performClick()
         awaitText("Show source")
         tap("Close preview")
         tapLink("the guide")
@@ -340,7 +346,9 @@ class FlowTest {
         ui.onAllNodesWithContentDescription("Image logo.png")
             .onFirst()
             .performScrollTo()
-            .performClick()
+            .performTouchInput { longClick() }
+        awaitText("Download")
+        ui.onNodeWithText("Open").performClick()
         awaitText("Save a copy")
         ui.onNodeWithContentDescription("logo.png").assertIsDisplayed()
         tap("Close preview")
@@ -397,24 +405,35 @@ class FlowTest {
         assertTrue(cached.parentFile!!.listFiles()!!.size <= 4)
         // Only launch an external app on a disposable AOSP emulator configured for this test.
         if (InstrumentationRegistry.getArguments().getString("htmlViewer") == "1") {
-            previewUpload("report.htm", "<!--" + "x".repeat(140000) + "-->" + html)
+            open("big-report.htm")
             awaitText("Open HTML in browser?")
             ui.onNodeWithText("Open browser").performClick()
             val automation = inst.uiAutomation
-            fun rendered(node: android.view.accessibility.AccessibilityNodeInfo): Boolean {
-                if (node.text?.toString() == "QiYan browser fixture") return true
-                return (0 until node.childCount).any { node.getChild(it)?.let(::rendered) == true }
+            // Android's viewer does not consistently expose WebView body text
+            // through accessibility. Verify the complete file it opened instead.
+            val share = cached.parentFile!!
+            fun opened(node: android.view.accessibility.AccessibilityNodeInfo): Boolean {
+                val title = node.text?.toString()
+                if (title != null && title.startsWith("report-") && title.endsWith(".html") &&
+                    java.io.File(share, title).length() > MEMORY_LIMIT) return true
+                return (0 until node.childCount).any { node.getChild(it)?.let(::opened) == true }
             }
             ui.waitUntil(15000) {
                 val window = automation.rootInActiveWindow
                 if (window?.packageName?.toString() == "com.android.htmlviewer")
-                    rendered(window)
+                    opened(window)
                 else {
                     var choice = window?.findAccessibilityNodeInfosByText("HTML Viewer")?.firstOrNull()
                     while (choice != null && !choice.isClickable) choice = choice.parent
                     choice?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
                     false
                 }
+            }
+            val report = share.listFiles()!!.single { it.length() > MEMORY_LIMIT }
+            java.io.RandomAccessFile(report, "r").use {
+                assertEquals(5L * 1024 * 1024 + 7 + html.length, it.length())
+                it.seek(it.length() - html.length)
+                assertEquals(html, it.readLine())
             }
             automation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
             awaitText("Trace")
@@ -443,6 +462,74 @@ class FlowTest {
         ui.onNodeWithText("Show source").performClick()
         awaitText(large.take(128 * 1024))
         tap("Close preview")
+        assertTrue(client.previewStream)
+        val transfers = context.downloadCache()
+        open("big-report.pdf", disconnectBeforePreview = true)
+        awaitText("Waiting for connection…")
+        ui.runOnIdle { screen.start() }
+        awaitText("Page 1 of 2")
+        assertTrue(transfers.listFiles().orEmpty().any { it.length() > MEMORY_LIMIT })
+        ui.onNodeWithText("Next").performClick()
+        awaitText("Page 2 of 2")
+        tap("Close preview")
+        ui.waitUntil(4000) { transfers.listFiles().isNullOrEmpty() }
+        open("big-archive.zip")
+        awaitText("Save a copy")
+        assertEquals(5L * 1024 * 1024, transfers.listFiles()!!.single().length())
+        tap("Close preview")
+        ui.waitUntil(4000) { transfers.listFiles().isNullOrEmpty() }
+        open("big-notes.txt")
+        awaitText("Save full file")
+        assertTrue(transfers.listFiles().isNullOrEmpty())
+        fun checkLargeSave(action: String) {
+            if (android.os.Build.VERSION.SDK_INT < 29) return
+            val resolver = context.contentResolver
+            val uri = resolver.insert(
+                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "qiyan-${java.util.UUID.randomUUID()}.txt")
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+                },
+            )!!
+            resolver.openOutputStream(uri, "wt")!!.close()
+            val filter = android.content.IntentFilter(android.content.Intent.ACTION_CREATE_DOCUMENT).apply {
+                addDataType("*/*")
+                addCategory(android.content.Intent.CATEGORY_OPENABLE)
+            }
+            val answer = android.app.Instrumentation.ActivityResult(
+                android.app.Activity.RESULT_OK, android.content.Intent().setData(uri),
+            )
+            val monitor = inst.addMonitor(filter, answer, true)
+            try {
+                ui.onNodeWithText(action).performClick()
+                ui.waitUntil(10000) {
+                    resolver.openFileDescriptor(uri, "r")?.use { it.statSize } == 5L * 1024 * 1024 + 3
+                }
+                resolver.openInputStream(uri)!!.use {
+                    assertEquals(5L * 1024 * 1024, it.skip(5L * 1024 * 1024))
+                    assertEquals("end", it.bufferedReader().readText())
+                }
+                assertTrue(transfers.listFiles().isNullOrEmpty())
+            } finally {
+                inst.removeMonitor(monitor)
+                resolver.delete(uri, null, null)
+            }
+        }
+        checkLargeSave("Save full file")
+        tap("Close preview")
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            ui.onNodeWithTag("composer").performTextInput("[Large notes](big-notes.txt)")
+            tap("Send")
+            tapLink("Large notes", hold = true)
+            awaitText("Download")
+            ui.onNodeWithText("Save full file").assertDoesNotExist()
+            checkLargeSave("Download")
+            ui.onNodeWithText("Download").assertDoesNotExist()
+            tap("Preview file")
+            ui.onNodeWithTag("file-path").performTextReplacement("big-notes.txt")
+            checkLargeSave("Download")
+            ui.onNodeWithTag("file-path").assertDoesNotExist()
+        }
         open("missing.txt")
         awaitText("Retry")
         tap("Close preview")

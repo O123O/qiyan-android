@@ -37,6 +37,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.flow.first
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -49,7 +50,8 @@ internal data class FileTarget(val key: String, val mapping: String, val file: D
 }
 
 internal class Viewer(val client: Client, val chat: Session) {
-    var relayed by mutableStateOf<FileTarget?>(null)
+    var relayed by mutableStateOf<Pair<FileTarget, Boolean>?>(null)
+    var menu by mutableStateOf<FileTarget?>(null)
     private val locks = Array(16) { Mutex() }
 
     private fun lock(target: FileTarget) = locks[target.hashCode() and 15]
@@ -74,7 +76,7 @@ internal class Viewer(val client: Client, val chat: Session) {
     suspend fun refresh(target: FileTarget, ready: FileResult.Ready) {
         if (ready.bitmap == null) return
         val thumbnail =
-            withContext(Dispatchers.Default) { decodeImage(ready.bytes, true) } ?: return
+            withContext(Dispatchers.Default) { decodeImage(ready.bytes, true, ready.file) } ?: return
         lock(target).withLock {
             images.put(target, thumbnail)
             lastRefresh = target
@@ -90,7 +92,7 @@ internal class Viewer(val client: Client, val chat: Session) {
             override fun sizeOf(key: FileTarget, value: Bitmap) = value.allocationByteCount
         }
 
-    fun open(session: Session, destination: Destination) {
+    fun open(session: Session, destination: Destination, more: Boolean = false) {
         when (destination) {
             is Destination.Web -> web = destination
             is Destination.File ->
@@ -98,7 +100,9 @@ internal class Viewer(val client: Client, val chat: Session) {
                     val target = FileTarget(session.key, session.mapping, destination)
                     // Relayed messages carry only a nickname. It may now point
                     // at a different project than the one that wrote the reply.
-                    if (session.key != chat.key) relayed = target else current = target
+                    if (session.key != chat.key) relayed = target to more
+                    else if (more) menu = target
+                    else current = target
                 }
         }
     }
@@ -142,7 +146,12 @@ internal fun FileActions(viewer: Viewer, session: Session) {
         )
     }
     if (viewer.client.readOnly) return
-    viewer.relayed?.let { target ->
+    viewer.menu?.let { target ->
+        val active = target.session(viewer.client)
+        if (active == null) LaunchedEffect(target) { viewer.menu = null }
+        else key(target) { FileMenu(viewer, target, active) }
+    }
+    viewer.relayed?.let { (target, more) ->
         val active = target.session(viewer.client)
         if (active == null) LaunchedEffect(target) { viewer.relayed = null }
         else
@@ -158,7 +167,7 @@ internal fun FileActions(viewer: Viewer, session: Session) {
                     TextButton(
                         onClick = {
                             viewer.relayed = null
-                            viewer.current = target
+                            if (more) viewer.menu = target else viewer.current = target
                         }
                     ) {
                         Text("Open")
@@ -172,8 +181,15 @@ internal fun FileActions(viewer: Viewer, session: Session) {
     if (viewer.entering) {
         var path by remember { mutableStateOf("") }
         val file = destination(path.trim()) as? Destination.File
+        val activity = LocalActivity.current as MainActivity
+        val transfer = rememberTransfer()
+        var progress by remember { mutableFloatStateOf(0f) }
+        val cancel = {
+            transfer.cancel()
+            viewer.entering = false
+        }
         AlertDialog(
-            onDismissRequest = { viewer.entering = false },
+            onDismissRequest = cancel,
             title = { Text("Preview a file") },
             text = {
                 Column {
@@ -186,28 +202,42 @@ internal fun FileActions(viewer: Viewer, session: Session) {
                         path,
                         { path = it },
                         singleLine = true,
+                        enabled = !transfer.busy,
                         modifier = Modifier.testTag("file-path"),
                         label = { Text("File path") },
                         placeholder = {
                             Text(if (session.worker) "docs/report.pdf" else "Upload path")
                         },
                     )
+                    if (transfer.busy) {
+                        if (progress > 0f) LinearProgressIndicator({ progress }, Modifier.fillMaxWidth())
+                        else LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { viewer.entering = false }) { Text("Cancel") }
-            },
+            dismissButton = { TextButton(onClick = cancel) { Text("Cancel") } },
             confirmButton = {
-                Button(
-                    enabled = file != null,
-                    onClick = {
-                        if (file != null) {
-                            viewer.entering = false
-                            viewer.open(session, file)
-                        }
-                    },
-                ) {
-                    Text("Preview")
+                Row {
+                    TextButton(
+                        enabled = file != null && !transfer.busy,
+                        onClick = {
+                            if (file != null) {
+                                val target = FileTarget(session.key, session.mapping, file)
+                                transfer.download(activity, viewer, session, target, { progress = it }) {
+                                    viewer.entering = false
+                                }
+                            }
+                        },
+                    ) { Text("Download") }
+                    Button(
+                        enabled = file != null && !transfer.busy,
+                        onClick = {
+                            if (file != null) {
+                                viewer.entering = false
+                                viewer.open(session, file)
+                            }
+                        },
+                    ) { Text("Preview") }
                 }
             },
         )
@@ -238,7 +268,10 @@ internal fun MessageContent(
         }
     parts.forEachIndexed { index, part ->
         if (index > 0) Spacer(Modifier.height(8.dp))
-        val open = { dest: Destination -> viewer.open(session, dest) }
+        val open = MessageLinks(
+            open = { viewer.open(session, it) },
+            menu = if (viewer.client.readOnly) null else { file -> viewer.open(session, file, more = true) },
+        )
         if (plain) Paragraph(part.text, open, plain = true) else Markdown(part.text, open)
         for (file in part.images) {
             val target = FileTarget(session.key, session.mapping, file)
@@ -272,12 +305,17 @@ private fun InlineImage(viewer: Viewer, target: FileTarget, session: Session) {
         }
     }
     Surface(
-        onClick = { viewer.current = target },
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.padding(top = 8.dp).widthIn(max = 420.dp).fillMaxWidth(),
         color = MaterialTheme.colorScheme.surfaceVariant,
     ) {
-        Column {
+        Column(
+            Modifier.combinedClickable(
+                onClick = { viewer.current = target },
+                onLongClickLabel = "File options",
+                onLongClick = { viewer.menu = target },
+            )
+        ) {
             val bmp = image
             if (bmp != null)
                 Image(
@@ -314,32 +352,45 @@ private fun InlineImage(viewer: Viewer, target: FileTarget, session: Session) {
 private fun HtmlDialog(viewer: Viewer, target: FileTarget, session: Session, source: () -> Unit) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val scope = rememberCoroutineScope()
-    var opening by remember { mutableStateOf(false) }
+    val transfer = rememberTransfer()
+    val opening = transfer.busy
+    var progress by remember { mutableFloatStateOf(0f) }
     var error by remember { mutableStateOf<String?>(null) }
-    val close = { viewer.current = null }
+    val close = {
+        transfer.cancel()
+        viewer.current = null
+    }
 
     fun open() {
-        if (opening) return
-        opening = true
-        error = null
-        scope.launch {
+        transfer.launch {
+            progress = 0f
+            error = null
             try {
                 val client = viewer.client
-                val result = client.preview(session, target.file.path, false, completeHtml = true)
+                val result = client.preview(session, target.file.path, false, complete = true) { progress = it }
                 when {
                     result is FileResult.Failed -> error = result.reason
                     result !is FileResult.Ready || result.truncated ->
                         error = "Incomplete HTML file. Update the server or open the source."
                     else -> {
-                        val intent = withContext(Dispatchers.IO) { context.htmlIntent(result.bytes) }
-                        if (
-                            target.session(client) == null ||
-                                client.readOnly ||
-                                client.hosts.current !== client ||
-                                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-                        ) return@launch
-                        context.openHtml(intent)
+                        var prepared: Intent? = null
+                        try {
+                            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
+                            withContext(Dispatchers.IO) {
+                                prepared = context.htmlIntent(result.bytes, result.file)
+                            }
+                            if (
+                                target.session(client) == null ||
+                                    client.readOnly ||
+                                    client.hosts.current !== client ||
+                                    !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                            ) return@launch
+                            context.openHtml(requireNotNull(prepared))
+                            prepared = null
+                        } finally {
+                            result.discard()
+                            prepared?.let { context.discardHtml(it) }
+                        }
                         close()
                     }
                 }
@@ -347,8 +398,6 @@ private fun HtmlDialog(viewer: Viewer, target: FileTarget, session: Session, sou
                 throw e
             } catch (_: Exception) {
                 error = "Could not open this file. Try View source or install an HTML viewer."
-            } finally {
-                opening = false
             }
         }
     }
@@ -365,7 +414,10 @@ private fun HtmlDialog(viewer: Viewer, target: FileTarget, session: Session, sou
                         "load external content. Linked project files are not included."
                 )
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                if (opening) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (opening) {
+                    if (progress > 0f) LinearProgressIndicator({ progress }, Modifier.fillMaxWidth())
+                    else LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
             }
         },
         dismissButton = {
@@ -383,7 +435,11 @@ private fun HtmlDialog(viewer: Viewer, target: FileTarget, session: Session, sou
 @Composable
 private fun FileDialog(viewer: Viewer, target: FileTarget, session: Session) {
     val activity = LocalActivity.current as MainActivity
-    val close = { viewer.current = null }
+    val transfer = rememberTransfer()
+    val close = {
+        transfer.cancel()
+        viewer.current = null
+    }
     Dialog(
         onDismissRequest = close,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -393,10 +449,18 @@ private fun FileDialog(viewer: Viewer, target: FileTarget, session: Session) {
         var result by remember { mutableStateOf<FileResult?>(null) }
         var attempt by remember { mutableIntStateOf(0) }
         val owner = LocalLifecycleOwner.current
+        var progress by remember { mutableFloatStateOf(0f) }
+        val savingFull = transfer.busy
+        DisposableEffect(target) {
+            onDispose { (result as? FileResult.Ready)?.discard() }
+        }
         LaunchedEffect(target, attempt, owner) {
             owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 if (result == null) {
-                    val loaded = viewer.client.preview(session, target.file.path, false)
+                    progress = 0f
+                    // The activity may resume before the server handshake completes.
+                    snapshotFlow { viewer.client.online }.first { it }
+                    val loaded = viewer.client.preview(session, target.file.path, false) { progress = it }
                     result = loaded
                     if (loaded is FileResult.Ready) viewer.refresh(target, loaded)
                 }
@@ -423,14 +487,34 @@ private fun FileDialog(viewer: Viewer, target: FileTarget, session: Session) {
                     }
                     val ready = result as? FileResult.Ready
                     if (ready != null && !ready.truncated)
-                        TextButton(onClick = { activity.saveCopy(target, ready.bytes) }) {
+                        TextButton(onClick = { activity.saveCopy(target, ready) }) {
                             Text("Save a copy")
+                        }
+                    else if (ready != null && viewer.client.previewStream)
+                        TextButton(
+                            enabled = !savingFull,
+                            onClick = {
+                                transfer.download(activity, viewer, session, target, { progress = it })
+                            },
+                        ) {
+                            Text("Save full file")
                         }
                 }
                 HorizontalDivider()
+                if (savingFull) {
+                    if (progress > 0f) LinearProgressIndicator({ progress }, Modifier.fillMaxWidth())
+                    else LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                     when (val item = result) {
-                        null -> CircularProgressIndicator()
+                        null ->
+                            if (!viewer.client.online) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("Waiting for connection…")
+                                    TextButton(onClick = viewer.client::refresh) { Text("Reconnect") }
+                                }
+                            } else if (progress > 0f) CircularProgressIndicator(progress = { progress })
+                            else CircularProgressIndicator()
                         is FileResult.Failed ->
                             Column(
                                 Modifier.padding(24.dp),
@@ -451,7 +535,7 @@ private fun FileDialog(viewer: Viewer, target: FileTarget, session: Session) {
                                 item.bitmap != null -> ZoomImage(item.bitmap, target.file.name)
                                 item.kind == "text" -> TextFile(target.file, item)
                                 item.kind == "pdf" && Build.VERSION.SDK_INT >= 28 ->
-                                    PdfDocument(item.bytes)
+                                    PdfDocument(item)
                                 else ->
                                     Text(
                                         "Use Save a copy to view this file in another app.",
@@ -546,15 +630,15 @@ private fun ZoomImage(bitmap: Bitmap, label: String) {
 }
 
 @Composable
-private fun PdfDocument(bytes: ByteArray) {
+private fun PdfDocument(content: FileResult.Ready) {
     val context = LocalContext.current.applicationContext
     var count by remember { mutableIntStateOf(0) }
     var index by remember { mutableIntStateOf(0) }
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     var failed by remember { mutableStateOf(false) }
-    LaunchedEffect(bytes) {
+    LaunchedEffect(content) {
         try {
-            context.withPdf(bytes) { pdf, total ->
+            context.withPdf(content) { pdf, total ->
                 count = total
                 snapshotFlow { index }
                     .collect { i ->

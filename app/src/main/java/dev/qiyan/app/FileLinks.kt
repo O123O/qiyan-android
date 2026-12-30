@@ -13,16 +13,21 @@ internal sealed interface Destination {
         val isHtml
             get() = name.endsWith(".html", true) || name.endsWith(".htm", true)
 
+        val isBinary
+            get() = isImage || name.substringAfterLast('.', "").lowercase() in binaries
+
         val isImage
             get() = name.substringAfterLast('.', "").lowercase() in images
     }
 }
 
 private val images = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
+private val binaries = "pdf zip doc docx ppt pptx xls xlsx tar gz 7z odt ods odp".split(" ").toSet()
 private val suffixes =
-    images +
-        "md markdown mdx txt text cfg mjs cjs kts cc scss conf json csv pdf ts tsx jsx js xml html htm css sh log java kt py go rs c cpp h hpp swift rb ini sql yaml yml toml diff patch svg zip doc docx ppt pptx xls xlsx tar gz 7z odt ods odp"
+    images + binaries +
+        "md markdown mdx txt text cfg mjs cjs kts cc scss conf json csv ts tsx jsx js xml html htm css sh log java kt py go rs c cpp h hpp swift rb ini sql yaml yml toml diff patch svg bin apk aab dat parquet npy npz wav mp3 mp4 mov webm"
             .split(" ")
+private val fileExtension = Regex("""[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}""")
 private val specialNames = setOf("Makefile", "Dockerfile", "LICENSE", "README", "CHANGELOG")
 private val controls = Regex("""[\p{Cc}\p{Cf}\\]""")
 private val scheme = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*:""")
@@ -66,9 +71,11 @@ internal fun destination(raw: String, explicit: Boolean = true): Destination? {
     )
         return null
     val name = path.substringAfterLast('/')
+    val extension = name.substringAfterLast('.', "")
+    // Accept custom formats in paths without turning every bare domain into a file.
+    val qualified = ('/' in path || href.startsWith("./")) && fileExtension.matches(extension)
     if (
-        !explicit &&
-            name.substringAfterLast('.', "").lowercase() !in suffixes &&
+        !explicit && !qualified && extension.lowercase() !in suffixes &&
             name !in specialNames
     )
         return null

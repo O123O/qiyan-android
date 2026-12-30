@@ -111,6 +111,7 @@ class QiYanApp : Application() {
         // Drafts live in memory only. Remove private image copies left by process death.
         pasteCache().listFiles()?.forEach { it.delete() }
         cleanHtmlShares()
+        downloadCache().listFiles()?.forEach { it.delete() }
         val old = getSharedPreferences("alerts", MODE_PRIVATE)
         if (!index.contains("routes")) {
             val saved = if (Credentials(this, primary).identity() != null) primary else ""
@@ -282,7 +283,7 @@ internal data class PendingDocument(
     }
 }
 
-internal class PendingSave(val route: String, val target: FileTarget, val bytes: ByteArray)
+internal class PendingSave(val route: String, val target: FileTarget, val input: java.io.InputStream)
 
 class Screen(app: Application) : AndroidViewModel(app) {
     private val owner = app as QiYanApp
@@ -305,19 +306,25 @@ class Screen(app: Application) : AndroidViewModel(app) {
                 client.readOnly ||
                 client.route != choice.route ||
                 choice.target.session(client) == null
-        )
+        ) {
+            choice.input.close()
             return
+        }
         viewModelScope.launch {
             val success =
-                withContext(Dispatchers.IO) {
-                    try {
+                try {
+                    withContext(Dispatchers.IO) {
                         requireNotNull(owner.contentResolver.openOutputStream(uri, "wt")).use {
-                            it.write(choice.bytes)
+                            choice.input.copyTo(it, 64 * 1024)
                         }
-                        true
-                    } catch (_: Exception) {
-                        false
                     }
+                    true
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                } finally {
+                    choice.input.close()
                 }
             android.widget.Toast.makeText(
                     owner,
@@ -398,6 +405,7 @@ class Screen(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        saveResult(null)
         stop()
         owner.release()
     }

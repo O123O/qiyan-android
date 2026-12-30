@@ -32,6 +32,7 @@ enum class Symbol {
     Eye,
     Hidden,
     Arrow,
+    Download,
     Clock,
     Copy,
 }
@@ -132,6 +133,14 @@ fun Glyph(
                     }
                     circle(3f)
                     if (icon == Symbol.Hidden) line(3f, 3f, 21f, 21f)
+                }
+                Symbol.Download -> {
+                    line(12f, 3f, 12f, 15f)
+                    line(7f, 10f, 12f, 15f)
+                    line(17f, 10f, 12f, 15f)
+                    line(4f, 16f, 4f, 20f)
+                    line(4f, 20f, 20f, 20f)
+                    line(20f, 20f, 20f, 16f)
                 }
                 Symbol.Arrow -> {
                     line(4f, 12f, 20f, 12f)

@@ -63,4 +63,67 @@ class PreviewTest {
             assertTrue(runCatching { r.use { readPreview(it, false, true) } }.isFailure)
         }
     }
+
+    private fun stream(size: Int, delivered: Int = size): Response {
+        val body = object : ResponseBody() {
+            override fun contentType(): MediaType? = null
+            override fun contentLength() = size.toLong()
+            private val data = okio.Buffer().write(ByteArray(delivered) { 42 })
+            override fun source() = data
+        }
+        return reply("", "file").newBuilder()
+            .header("X-QiYan-Stream", "1")
+            .body(body)
+            .build()
+    }
+
+    @Test
+    fun onlyLargeTransfersUseTemporaryStorage() {
+        val dir = java.nio.file.Files.createTempDirectory("qiyan-file-test").toFile()
+        try {
+            fun read(size: Int) = stream(size).use { readPreview(it, false, true, dir) as FileResult.Ready }
+            val small = read(MEMORY_LIMIT)
+            assertNull(small.file)
+            assertEquals(MEMORY_LIMIT, small.bytes.size)
+            assertTrue(dir.listFiles()!!.isEmpty())
+            val large = read(MEMORY_LIMIT + 1)
+            assertTrue(large.bytes.isEmpty())
+            assertEquals(MEMORY_LIMIT + 1L, large.file!!.length())
+            large.input().use {
+                large.discard()
+                assertTrue(dir.listFiles()!!.isEmpty())
+                assertEquals(MEMORY_LIMIT + 1L, it.copyTo(java.io.OutputStream.nullOutputStream()))
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun interruptedOrAmbiguousTransfersLeaveNoFiles() {
+        val dir = java.nio.file.Files.createTempDirectory("qiyan-file-test").toFile()
+        try {
+            for (response in listOf(
+                stream(MEMORY_LIMIT + 1, MEMORY_LIMIT),
+                stream(MEMORY_LIMIT + 1, MEMORY_LIMIT + 2),
+                stream(-1, 1),
+                stream(3, 1),
+                reply("x", "file"),
+                stream(4).newBuilder().header("X-QiYan-Truncated", "1").build(),
+                stream(4).newBuilder().header("Content-Encoding", "gzip").build(),
+            )) {
+                assertTrue(runCatching { response.use { readPreview(it, false, true, dir) } }.isFailure)
+                assertTrue(dir.listFiles()!!.isEmpty())
+            }
+            val interrupted = runCatching {
+                stream(MEMORY_LIMIT + 1).use {
+                    readPreview(it, false, true, dir) { throw java.io.IOException("disconnect") }
+                }
+            }
+            assertTrue(interrupted.isFailure)
+            assertTrue(dir.listFiles()!!.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

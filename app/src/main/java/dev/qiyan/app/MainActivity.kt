@@ -91,17 +91,19 @@ class MainActivity : ComponentActivity() {
             screen.saveResult(it)
         }
 
-    internal fun saveCopy(target: FileTarget, bytes: ByteArray) {
+    internal fun saveCopy(target: FileTarget, content: FileResult.Ready) {
         val active = client
         if (active.readOnly || screen.saving != null || target.session(active) == null) return
-        screen.saving = PendingSave(active.route, target, bytes)
         try {
+            // Hold a read handle across the document picker. Locking QiYan can
+            // dispose the viewer and unlink its temporary file in the meantime.
+            screen.saving = PendingSave(active.route, target, content.input())
             saveDocument.launch(target.file.name)
-        } catch (_: RuntimeException) {
-            screen.saving = null
+        } catch (_: Exception) {
+            screen.saveResult(null)
             android.widget.Toast.makeText(
                     this,
-                    "No file picker available",
+                    "Unable to prepare a copy",
                     android.widget.Toast.LENGTH_SHORT,
                 )
                 .show()
@@ -860,7 +862,7 @@ private val markup = setOf('*', '_', '#', '>', '~', '`', '[', '\n', '\\')
 @Composable
 internal fun Paragraph(
     body: String,
-    open: ((Destination) -> Unit)?,
+    open: MessageLinks?,
     code: Boolean = false,
     plain: Boolean = false,
 ) {
@@ -900,8 +902,12 @@ internal fun Paragraph(
                     else Modifier
                 )
                 .semantics { text = AnnotatedString(body) },
-        onReset = { it.tag = null },
+        onReset = {
+            it.tag = null
+            it.fileMenu = null
+        },
         update = { view ->
+            view.fileMenu = open?.menu
             view.setTextColor(color)
             view.setLinkTextColor(linkColor)
             val signature = listOf(layout ?: body, plain, open != null, dark)
@@ -918,7 +924,7 @@ internal fun Paragraph(
                 layout?.restore(formatted)
                 val styled = android.text.SpannableString(formatted)
                 styled.linkDestinations(
-                    if (open == null) null else { target -> openLatest?.invoke(target) }
+                    if (open == null) null else { target -> openLatest?.open?.invoke(target) }
                 )
                 highlight(styled, dark)
                 view.text = styled

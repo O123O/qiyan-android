@@ -13,10 +13,36 @@ import android.view.ViewConfiguration
 import android.widget.TextView
 import kotlin.math.abs
 
+internal class MessageLinks(
+    val open: (Destination) -> Unit,
+    val menu: ((Destination.File) -> Unit)?,
+)
+
+private class MessageLink(
+    val target: Destination,
+    private val open: (Destination) -> Unit,
+) : ClickableSpan() {
+    override fun onClick(widget: View) = open(target)
+}
+
 // A selectable TextView normally uses arrow-key movement. Replacing it with
 // LinkMovementMethod interferes with long-press selection and dragging handles.
 internal class MessageText(context: Context) : TextView(context) {
     private var down: ClickableSpan? = null
+    var fileMenu: ((Destination.File) -> Unit)? = null
+
+    override fun performLongClick(): Boolean {
+        val span = down as? MessageLink
+        val file = span?.target as? Destination.File
+        val menu = fileMenu
+        if (file == null || menu == null || (text as? Spanned)?.getSpanStart(span) == -1)
+            return super.performLongClick()
+        down = null
+        (text as? Spannable)?.let { Selection.removeSelection(it) }
+        menu(file)
+        return true
+    }
+
     private var x0 = 0f
     private var y0 = 0f
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
@@ -80,9 +106,7 @@ internal fun SpannableString.linkDestinations(open: ((Destination) -> Unit)?) {
     fun link(start: Int, end: Int, dest: Destination?) {
         if (open == null || dest == null || start >= end) return
         setSpan(
-            object : ClickableSpan() {
-                override fun onClick(widget: View) = open(dest)
-            },
+            MessageLink(dest, open),
             start,
             end,
             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,

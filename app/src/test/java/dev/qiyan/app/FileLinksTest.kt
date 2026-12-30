@@ -31,6 +31,14 @@ class FileLinksTest {
     }
 
     @Test
+    fun projectPathsAcceptUnusualExtensionsButIgnoreBareDomains() {
+        val files = destinations("results/raw.feather ./weights.onnx [data](artifact.blob) example.org")
+        assertEquals(listOf("results/raw.feather", "weights.onnx", "artifact.blob"),
+            files.map { (it as Destination.File).path })
+        assertTrue(destinations("../private/raw.feather .secrets/weights.onnx").isEmpty())
+    }
+
+    @Test
     fun uploadStoreCanHaveAHiddenParent() {
         val path = "/home/example/.qiyan-bot/data/web-uploads/1700000000000-abc123-sample.png"
         assertEquals(listOf(Destination.File(path)), destinations(path))
