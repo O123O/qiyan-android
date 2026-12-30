@@ -58,6 +58,7 @@ internal data class PushUpdate(
             .put("route", route)
             .put("senderId", config?.senderId)
             .put("previews", previews)
+            .put("routing", fid != null && !previews)
             .put("muted", JSONArray(muted.toList()))
 
     fun refreshOffline(
@@ -93,23 +94,30 @@ internal data class PushUpdate(
             return call.execute().use { response ->
                 if (!response.isSuccessful) return@use false
                 val key =
-                    if (previews) {
+                    if (fid != null) {
                         val source = response.body!!.source()
                         if (source.request(1025)) return@use false
-                        JSONObject(source.readUtf8()).optString("previewKey").ifEmpty {
+                        val registration = JSONObject(source.readUtf8())
+                        if (previews) registration.optString("previewKey").ifEmpty { return@use false }
+                        // Older servers ignore routing and continue sending generic alerts.
+                        else registration.optString("routingKey").takeIf { it.isNotEmpty() }
+                    } else null
+                // Serialize key changes from cold and foreground registrations. A stale
+                // response must never remove the key installed by a newer response.
+                synchronized(publishing) {
+                    if (publishing[route] !== call || app.pushUpdate(route, identity) != this)
+                        return@use false
+                    val vault = Credentials(app, route)
+                    if (key == null) vault.delete(identity.alertAlias())
+                    else {
+                        identity.installAlertKey(key)
+                        if (app.pushUpdate(route, identity) != this) {
+                            vault.delete(identity.alertAlias())
                             return@use false
                         }
-                    } else null
-                if (publishing[route] !== call || app.pushUpdate(route, identity) != this)
-                    return@use false
-                val vault = Credentials(app, route)
-                if (key == null) vault.delete(identity.alertAlias())
-                else {
-                    identity.installAlertKey(key)
-                    if (app.pushUpdate(route, identity)?.previews != true)
-                        vault.delete(identity.alertAlias())
+                    }
+                    true
                 }
-                true
             }
         } finally {
             publishing.remove(route, call)
@@ -127,7 +135,7 @@ internal fun QiYanApp.pushUpdate(route: String, identity: Identity): PushUpdate?
         enrollment.getString("fid", null) ?: return null,
         enrollment.getString("attempt", null) ?: return null,
         enrollment.config(identity.id) ?: return null,
-        !locked && settings.getBoolean("previews", false),
+        settings.getBoolean(RICH_ALERTS, false),
         settings.getStringSet("muted", emptySet()).orEmpty().toSet(),
     )
 }
@@ -250,6 +258,10 @@ class Push(private val app: QiYanApp, private val route: String) {
 
     fun needsRemoval() = prefs.getBoolean("remove", false)
 
+    fun pending() {
+        message = "Waiting for the server to confirm notification settings."
+    }
+
     fun report(success: Boolean) {
         if (success && !enabled) prefs.edit { remove("remove") }
         message =
@@ -348,7 +360,9 @@ fun showCloudAlert(
     val event = data["event"] ?: return
     if (runCatching { UUID.fromString(event).toString() }.getOrNull() != event) return
     val attempt = prefs.getString("attempt", null)
-    val detail = data["box"]?.let { identity.preview(event, it) }
+    // A delayed packet encrypted under an old key must not consume the live
+    // event ID or bypass mute rules. Legacy generic alerts have no box at all.
+    val detail = data["box"]?.let { identity.preview(event, it) ?: return }
     // Keep decryption on the Firebase worker. Serialize the final checks and notification
     // with opt-out, privacy changes and disconnect, before the service callback returns.
     runBlocking(Dispatchers.Main.immediate) {
@@ -394,30 +408,8 @@ internal fun postCloudAlert(
     manager.createNotificationChannel(
         NotificationChannel(CHANNEL, "Conversation updates", NotificationManager.IMPORTANCE_DEFAULT)
     )
-    val unlocked =
-        !context.locked && !context.getSystemService(KeyguardManager::class.java).isDeviceLocked
-    if (detail != null && settings.getBoolean("previews", false) && unlocked) {
-        val alert =
-            genericAlert(context)
-                .setColor(swatches[context.tint(route)].toInt())
-                .setContentIntent(openChat(context, detail.key, route))
-                .setCategory(Notification.CATEGORY_MESSAGE)
-                .details(
-                    context,
-                    context.serverTitle(route, detail.title),
-                    requireNotNull(alertStatus(detail.kind)),
-                    detail.reply,
-                )
-                .build()
-        manager.notify("$route/${detail.key}", CLOUD_ID, alert)
-    } else {
-        val builder = genericAlert(context).setContentIntent(openChat(context, null, route))
-        if (unlocked)
-            builder
-                .setContentTitle(context.serverTitle(route, "QiYan"))
-                .setPublicVersion(genericAlert(context).build())
-        manager.notify("$route/", CLOUD_ID, builder.build())
-    }
+    val alert = conversationAlert(context, route, detail, settings.getBoolean(RICH_ALERTS, false))
+    manager.notify("$route/${detail?.key.orEmpty()}", CLOUD_ID, alert.build())
 }
 
 @Synchronized

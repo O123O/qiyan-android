@@ -10,6 +10,9 @@ internal sealed interface Destination {
         val name
             get() = path.substringAfterLast('/')
 
+        val isHtml
+            get() = name.endsWith(".html", true) || name.endsWith(".htm", true)
+
         val isImage
             get() = name.substringAfterLast('.', "").lowercase() in images
     }
@@ -18,7 +21,7 @@ internal sealed interface Destination {
 private val images = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
 private val suffixes =
     images +
-        "md markdown mdx txt text cfg mjs cjs kts cc scss conf json csv pdf ts tsx jsx js xml html css sh log java kt py go rs c cpp h hpp swift rb ini sql yaml yml toml diff patch svg zip doc docx ppt pptx xls xlsx tar gz 7z odt ods odp"
+        "md markdown mdx txt text cfg mjs cjs kts cc scss conf json csv pdf ts tsx jsx js xml html htm css sh log java kt py go rs c cpp h hpp swift rb ini sql yaml yml toml diff patch svg zip doc docx ppt pptx xls xlsx tar gz 7z odt ods odp"
             .split(" ")
 private val specialNames = setOf("Makefile", "Dockerfile", "LICENSE", "README", "CHANGELOG")
 private val controls = Regex("""[\p{Cc}\p{Cf}\\]""")

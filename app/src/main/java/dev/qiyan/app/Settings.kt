@@ -189,7 +189,7 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                             }
                         }
                         Text(
-                            "Google receives installation, pairing and event IDs and any encrypted preview through this server’s Firebase project.",
+                            "Google receives installation, pairing and event IDs. Worker details and optional reply text are encrypted for this phone.",
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
                             color = colors.onSurfaceVariant,
@@ -215,16 +215,13 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                             color = colors.onSurfaceVariant,
                         )
                     }
-                    if (alerts.previews || (granted && !alerts.locked)) {
-                        Toggle("Rich notifications", alerts.previews) {
-                            alerts.previews(it)
-                            client.connect()
-                        }
+                    if (alerts.previews || granted) {
+                        Toggle("Rich notifications", alerts.previews, client::changePreviews)
                         Text(
-                            if (alerts.locked)
-                                "Previews will resume when you disable Require unlock. Turn off rich notifications to keep them hidden."
-                            else
-                                "Include up to 160 characters of the reply when the phone is unlocked at delivery. Apps with notification access can read the preview.",
+                            "Show up to 160 characters of a reply, even with Require unlock on. " +
+                                "Use a secure screen lock and hide sensitive content to see just the server and worker " +
+                                "on the lock screen. Otherwise rich alerts may be hidden until unlock. " +
+                                "Apps with notification access can read previews.",
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
                             color = colors.onSurfaceVariant,
@@ -291,7 +288,8 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                     StatusWidget.render(ctx)
                 }
                 Text(
-                    "Use biometrics or screen lock to open QiYan. For all servers, alerts hide worker names and previews and omit Reply and Stop task.",
+                    "Unlock QiYan to open a chat. Alerts still show the server and worker. " +
+                        "Each server keeps its rich notification setting. Reply and Stop task are disabled for all servers.",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = colors.onSurfaceVariant,

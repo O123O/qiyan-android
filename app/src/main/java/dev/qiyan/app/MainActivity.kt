@@ -46,6 +46,10 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
@@ -279,7 +283,7 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
         enableEdgeToEdge()
         gated = client.alerts.locked
-        if (savedInstanceState == null) (application as QiYanApp).open(intent)
+        if (savedInstanceState == null) screen.open(intent, gated)
         setContent {
             if (Build.VERSION.SDK_INT < 33) {
                 val secure = client.alerts.locked
@@ -396,7 +400,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        (application as QiYanApp).open(intent)
+        screen.open(intent, gated && client.alerts.locked)
     }
 }
 
@@ -927,7 +931,10 @@ internal fun Paragraph(
 @Composable
 private fun Composer(client: Client, s: Session, onSend: () -> Unit) {
     val editor = client.editor ?: return
-    val hasText by remember(editor) { derivedStateOf { editor.field.text.isNotBlank() } }
+    val reason = remember(editor) { derivedStateOf { client.sendBlockReason } }.value
+    var showWarning by remember(editor) { mutableStateOf(false) }
+    // The socket can drop after composition but before the click handler runs.
+    if (reason == null && showWarning) SideEffect { showWarning = false }
     Surface(
         Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
         color = colors.surfaceContainer,
@@ -935,6 +942,22 @@ private fun Composer(client: Client, s: Session, onSend: () -> Unit) {
         shape = RoundedCornerShape(28.dp),
     ) {
         Column {
+            if (showWarning && reason != null) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, top = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        reason,
+                        modifier =
+                            Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                        color = colors.error,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (!client.online && !client.sending)
+                        TextButton(onClick = client::refresh) { Text("Reconnect") }
+                }
+            }
             PastedImages(editor, client.sending)
             Row(
                 Modifier.padding(4.dp),
@@ -967,23 +990,28 @@ private fun Composer(client: Client, s: Session, onSend: () -> Unit) {
                     },
                 )
                 FilledIconButton(
-                    enabled =
-                        client.online &&
-                            !client.uploading &&
-                            !client.sending &&
-                            editor.pending == 0 &&
-                            (hasText || editor.images.isNotEmpty()),
-                    onClick = onSend,
+                    onClick = {
+                        // A tap on a blocked button must never queue a send across a reconnect.
+                        if (reason != null || client.sendBlockReason != null) showWarning = true
+                        else {
+                            showWarning = false
+                            onSend()
+                        }
+                    },
+                    modifier = Modifier.semantics {
+                        contentDescription = "Send"
+                        if (client.sending) stateDescription = "Sending"
+                    },
                     colors =
                         IconButtonDefaults.filledIconButtonColors(
-                            contentColor = colors.onPrimary,
-                            disabledContainerColor = colors.secondaryContainer,
-                            disabledContentColor = muted,
+                            containerColor =
+                                if (reason == null) colors.primary else colors.secondaryContainer,
+                            contentColor = if (reason == null) colors.onPrimary else muted,
                         ),
                 ) {
                     if (client.sending)
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    else Glyph(Symbol.Up, "Send")
+                    else Glyph(Symbol.Up)
                 }
             }
         }

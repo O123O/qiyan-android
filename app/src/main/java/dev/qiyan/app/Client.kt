@@ -68,7 +68,7 @@ class Client(private val app: QiYanApp, val route: String) {
     private var timeline = Timeline()
     private var requested = ""
     private val drafts = mutableStateMapOf<String, EditorDraft>()
-    private var pendingOpen: Pair<String, String?>? = null
+    private var pendingOpen: Pair<String, String>? = null
     private var suspended = route in app.routes
     private var connectedAt: Long? = null
     internal val streaming
@@ -376,7 +376,7 @@ class Client(private val app: QiYanApp, val route: String) {
     private fun openSocket() {
         val delivery = JSONObject().put("mode", alerts.delivery.wire).put("urgent", alerts.urgent)
         val cursor = alerts.cursor
-        val previews = alerts.previews && !alerts.locked
+        val previews = alerts.previews
         socket =
             http.newWebSocket(
                 request("/ws").build(),
@@ -446,13 +446,13 @@ class Client(private val app: QiYanApp, val route: String) {
         }
     }
 
-    fun openFromNotification(key: String, mapping: String? = null) {
+    fun openFromNotification(key: String, mapping: String) {
         if (!online) {
             select(null)
             pendingOpen = key to mapping
             return
         }
-        val target = sessions.find { it.key == key && (mapping == null || it.mapping == mapping) }
+        val target = sessions.find { it.key == key && it.mapping == mapping }
         if (target != null && target.matches(selected) && streaming) return
         select(target)
         if (target == null) error = "Conversation is no longer available."
@@ -517,6 +517,7 @@ class Client(private val app: QiYanApp, val route: String) {
             JSONObject()
                 .put("type", "subscribe")
                 .put("conversation", session.conversation())
+                .put("mappingId", session.mapping)
                 .put("historyLimit", HISTORY_PAGE)
                 .put("cached", cached)
         if (subscription.isNotEmpty())
@@ -562,8 +563,10 @@ class Client(private val app: QiYanApp, val route: String) {
                 val fresh = sessions.firstOrNull { it.key == active?.key }
                 val target = pendingOpen
                 if (target != null) openFromNotification(target.first, target.second)
-                else if (active?.mapping != fresh?.mapping) select(fresh)
-                else {
+                else if (active != null && active.mapping != fresh?.mapping) {
+                    select(null)
+                    error = "Conversation is no longer available."
+                } else {
                     selected = fresh
                     if (fresh != null && app.canStream(this) && requested != fresh.key) subscribe()
                 }
@@ -652,6 +655,16 @@ class Client(private val app: QiYanApp, val route: String) {
                 rows = timeline.rows()
             }
         }
+    }
+
+    fun changePreviews(value: Boolean) {
+        alerts.previews(value)
+        if (push.enabled) {
+            push.pending()
+            // Use the existing grant even if the UI stops during the next handshake.
+            syncPush()
+        }
+        connect()
     }
 
     fun syncPush() {
@@ -764,7 +777,12 @@ class Client(private val app: QiYanApp, val route: String) {
         }
     }
 
-    internal suspend fun preview(session: Session, path: String, thumbnail: Boolean): FileResult {
+    internal suspend fun preview(
+        session: Session,
+        path: String,
+        thumbnail: Boolean,
+        completeHtml: Boolean = false,
+    ): FileResult {
         val current = generation
         fun valid() =
             generation == current &&
@@ -777,8 +795,9 @@ class Client(private val app: QiYanApp, val route: String) {
         val bytes = previewBytes
         val request =
             if (bytes) {
+                val download = if (completeHtml) "&download=1" else ""
                 request(
-                        "$endpoint?path=${Uri.encode(path)}&mappingId=${Uri.encode(session.mapping)}"
+                        "$endpoint?path=${Uri.encode(path)}&mappingId=${Uri.encode(session.mapping)}$download"
                     )
                     .build()
             } else {
@@ -846,14 +865,28 @@ class Client(private val app: QiYanApp, val route: String) {
         }
     }
 
+    internal val sendBlockReason: String?
+        get() {
+            val draft = editor ?: return "Open a conversation first."
+            return when {
+                readOnly -> "This device has read-only access."
+                sending -> "A message is already being sent."
+                !online -> offlineSendReason(lookupFailed, connectionError)
+                uploading -> "Wait for the file upload to finish."
+                draft.pending > 0 -> "Wait for the images to finish loading."
+                draft.images.isEmpty() && draft.field.text.isBlank() ->
+                    "Type a message or attach an image."
+                else -> null
+            }
+        }
+
     fun send(session: Session) {
-        if (!online || readOnly || sending || uploading || !session.matches(selected)) return
+        if (!session.matches(selected) || sendBlockReason != null) return
         val original = editor ?: return
         original.problem = null
         val revision = original.revision
         val text = original.text
         val images = original.images.toList()
-        if (original.pending > 0 || (text.isBlank() && images.isEmpty())) return
         sending = true
         val current = generation
         clientScope.launch {

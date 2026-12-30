@@ -17,6 +17,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 
 const val POST = "android.permission.POST_NOTIFICATIONS"
+// Earlier opt-ins covered excerpts delivered only while the phone was unlocked.
+// Use a new preference so every existing pairing requires fresh consent.
+internal const val RICH_ALERTS = "richAlerts"
 private const val LIVE = "monitor"
 const val CHANNEL = "attention"
 private const val SERVICE_ID = 52
@@ -77,7 +80,7 @@ class Alerts(private val app: QiYanApp, private val route: String) {
         app.client(route)?.connect()
     }
 
-    var previews by mutableStateOf(prefs.getBoolean("previews", false))
+    var previews by mutableStateOf(prefs.getBoolean(RICH_ALERTS, false))
         private set
 
     var muted by mutableStateOf(prefs.getStringSet("muted", emptySet()).orEmpty().toSet())
@@ -124,7 +127,7 @@ class Alerts(private val app: QiYanApp, private val route: String) {
 
     fun previews(value: Boolean) {
         previews = value
-        prefs.edit { putBoolean("previews", value) }
+        prefs.edit { putBoolean(RICH_ALERTS, value) }
         if (!value) {
             dismissDetails()
             service?.refresh()
@@ -211,6 +214,7 @@ class Alerts(private val app: QiYanApp, private val route: String) {
         val color: Int,
         val label: String,
         val key: String?,
+        val tapMapping: String?,
         val progress: Boolean,
         val stopMapping: String?,
         val stopTurn: String?,
@@ -262,6 +266,7 @@ class Alerts(private val app: QiYanApp, private val route: String) {
                 client.color,
                 label,
                 if (multi) null else single?.key,
+                if (multi) null else single?.mapping,
                 client.online && active > 0,
                 stop?.mapping,
                 stop?.turn,
@@ -269,7 +274,7 @@ class Alerts(private val app: QiYanApp, private val route: String) {
         if (status == previous) return status
         val intent = Intent(app, Monitor::class.java).setAction("pause")
         val notification =
-            base(app, LIVE, "QiYan", label, status.key, route)
+            base(app, LIVE, "QiYan", label, status.key, route, status.tapMapping)
                 .apply {
                     setOnlyAlertOnce(true)
                     setOngoing(true)
@@ -304,14 +309,15 @@ class Alerts(private val app: QiYanApp, private val route: String) {
     }
 
     fun receive(e: JSONObject, sessions: List<Session>) {
+        val key = e.getJSONObject("conversation").key()
+        val s = sessions.find { it.key == key } ?: return
+        if (e.has("mappingId") && e.optString("mappingId") != s.mapping) return
         val id = e.optString("alertCursor")
         if (id.isNotBlank()) {
             if (id == cursor) return
             cursor = id
             if (!markFirst(app, id, route)) return
         }
-        val key = e.getJSONObject("conversation").key()
-        val s = sessions.find { it.key == key } ?: return
         if (
             !app.canNotify() ||
                 delivery == Delivery.Off ||
@@ -320,21 +326,16 @@ class Alerts(private val app: QiYanApp, private val route: String) {
                 (quiet && quietNow(start, end, LocalTime.now().toSecondOfDay() / 60))
         )
             return
-        val status = alertStatus(e.optString("kind")) ?: return
-        val hidden = locked || app.getSystemService(KeyguardManager::class.java).isDeviceLocked
-        val title =
-            if (hidden) "QiYan" else app.serverTitle(route, if (previews) s.title else "QiYan")
-        val message = if (!hidden && previews) status else "New activity · Open QiYan to review"
-        val reply = if (!hidden && previews) e.optString("preview") else ""
+        val kind = e.optString("kind")
+        if (alertStatus(kind) == null) return
+        val detail = Preview(key, kind, e.optString("preview"), s.mapping)
         val n =
-            base(app, CHANNEL, title, message, key, route, s.mapping)
-                .details(app, title, message, reply)
+            conversationAlert(app, route, detail, previews)
                 .apply {
-                    setAutoCancel(true)
-                    setCategory(Notification.CATEGORY_MESSAGE)
                     if (
-                        !hidden &&
+                        !locked &&
                             previews &&
+                            !app.getSystemService(KeyguardManager::class.java).isDeviceLocked &&
                             !Credentials(app, route).readOnly &&
                             id.isNotEmpty() &&
                             Build.VERSION.SDK_INT >= 31
@@ -524,6 +525,7 @@ class QuickAction : BroadcastReceiver() {
                                 "Action unconfirmed · Check conversation",
                                 key,
                                 route,
+                                parts[2],
                             )
                             .setAutoCancel(true)
                             .build(),

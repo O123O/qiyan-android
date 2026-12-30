@@ -24,6 +24,13 @@ class FileLinksTest {
     }
 
     @Test
+    fun htmlDocumentsUseTheBrowserOnlyForLocalHtmlExtensions() {
+        val links = destinations("report.HTM [report](docs/index.Html#part) archive.html.txt https://example.org/index.html")
+        assertEquals(listOf(true, true, false), links.filterIsInstance<Destination.File>().map { it.isHtml })
+        assertTrue(links.last() is Destination.Web)
+    }
+
+    @Test
     fun uploadStoreCanHaveAHiddenParent() {
         val path = "/home/example/.qiyan-bot/data/web-uploads/1700000000000-abc123-sample.png"
         assertEquals(listOf(Destination.File(path)), destinations(path))

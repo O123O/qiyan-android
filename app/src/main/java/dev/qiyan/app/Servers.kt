@@ -21,11 +21,6 @@ internal val swatches =
 internal fun Context.prefs(name: String, route: String) =
     getSharedPreferences(if (route == hosts.primary) name else "$name.$route", Context.MODE_PRIVATE)
 
-internal fun Context.serverTitle(route: String, title: String): String {
-    val name = hosts.label(route)
-    return if (hosts.routes.size > 1 || name != "Server 1") "$name · $title" else title
-}
-
 class QiYanApp : Application() {
     internal val recent = RecentChats()
 
@@ -115,6 +110,7 @@ class QiYanApp : Application() {
         if (android.os.Build.VERSION.SDK_INT >= 28 && android.os.Process.isIsolated()) return
         // Drafts live in memory only. Remove private image copies left by process death.
         pasteCache().listFiles()?.forEach { it.delete() }
+        cleanHtmlShares()
         val old = getSharedPreferences("alerts", MODE_PRIVATE)
         if (!index.contains("routes")) {
             val saved = if (Credentials(this, primary).identity() != null) primary else ""
@@ -239,18 +235,16 @@ class QiYanApp : Application() {
         naming = null
         // Choose the chat before activation can resubscribe a different saved selection.
         val key = intent.getStringExtra("conversation")
-        if (key == null) destination.select(null)
-        else destination.openFromNotification(key, intent.getStringExtra("mapping"))
+        val mapping = intent.getStringExtra("mapping")
+        if (key == null || mapping.isNullOrBlank()) destination.select(null)
+        else destination.openFromNotification(key, mapping)
         activate(destination)
     }
 
     fun lock(value: Boolean) {
         locked = value
         index.edit { putBoolean("locked", value) }
-        clients.forEach {
-            it.alerts.privacyChanged(value)
-            if (it.alerts.previews && it.route in routes) it.connect()
-        }
+        clients.forEach { it.alerts.privacyChanged(value) }
         monitor?.refresh()
         StatusWidget.render(this)
     }
@@ -377,7 +371,21 @@ class Screen(app: Application) : AndroidViewModel(app) {
     // Retain drafts across rotation and backgrounding, independent of network use.
     private var started = false
 
+    // Keep only the latest tap across rotation. Resolve it against the current
+    // pairing and worker mapping after authentication, even with monitoring on.
+    private var pendingTap: Intent? = null
+
+    internal fun open(intent: Intent, gated: Boolean) {
+        if (!intent.hasExtra("server")) return
+        pendingTap = if (gated) intent else null
+        if (!gated) owner.open(intent)
+    }
+
     fun start() {
+        pendingTap?.let {
+            pendingTap = null
+            owner.open(it)
+        }
         if (started) return
         started = true
         owner.started(1)

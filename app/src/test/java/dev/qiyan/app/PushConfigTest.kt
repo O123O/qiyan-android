@@ -59,6 +59,10 @@ class PushConfigTest {
         assertEquals(config.senderId, body.getString("senderId"))
         assertEquals("worker:mobile", body.getJSONArray("muted").getString(0))
         assertTrue(body.getBoolean("previews"))
+        assertFalse(body.getBoolean("routing"))
+        val basic = update.copy(previews = false).body()
+        assertTrue(basic.getBoolean("routing"))
+        assertFalse(basic.getBoolean("previews"))
         assertFalse(body.has("attempt"))
     }
 
@@ -104,6 +108,7 @@ class PushConfigTest {
         assertTrue(body.isNull("fid"))
         assertFalse(body.has("senderId"))
         assertFalse(body.getBoolean("previews"))
+        assertFalse(body.getBoolean("routing"))
         assertEquals(0, body.getJSONArray("muted").length())
     }
 }

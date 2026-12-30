@@ -7,6 +7,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConversationActionsTest {
+    @Test
+    fun offlineSendExplainsDnsAndPreservesSpecificConnectionErrors() {
+        assertEquals(
+            "DNS lookup failed. Check your Wi-Fi or VPN.",
+            offlineSendReason(true, null),
+        )
+        val certificate = "Could not verify this server."
+        assertEquals(certificate, offlineSendReason(false, certificate))
+        assertEquals("Offline. Check your connection or VPN.", offlineSendReason(false, null))
+    }
+
     private val worker =
         JSONArray(javaClass.getResource("/http.json")!!.readText())
             .getJSONObject(0)

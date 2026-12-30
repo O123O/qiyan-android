@@ -21,6 +21,10 @@ internal fun List<Session>.projectWorkers(): List<Session> {
 internal fun Session.matches(current: Session?) =
     current != null && current.key == key && current.mapping == mapping
 
+internal fun offlineSendReason(lookupFailed: Boolean, connectionError: String?): String =
+    if (lookupFailed) "DNS lookup failed. Check your Wi-Fi or VPN."
+    else connectionError ?: "Offline. Check your connection or VPN."
+
 internal fun Session.messageBody(draft: Draft) =
     JSONObject()
         .put("mappingId", mapping)

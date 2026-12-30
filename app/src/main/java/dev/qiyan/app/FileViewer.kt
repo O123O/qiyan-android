@@ -215,7 +215,12 @@ internal fun FileActions(viewer: Viewer, session: Session) {
     viewer.current?.let { target ->
         val active = target.session(viewer.client)
         if (active == null) LaunchedEffect(target) { viewer.current = null }
-        else key(target) { FileDialog(viewer, target, active) }
+        else key(target) {
+            var source by remember { mutableStateOf(false) }
+            if (target.file.isHtml && !source)
+                HtmlDialog(viewer, target, active) { source = true }
+            else FileDialog(viewer, target, active)
+        }
     }
 }
 
@@ -303,6 +308,76 @@ private fun InlineImage(viewer: Viewer, target: FileTarget, session: Session) {
             }
         }
     }
+}
+
+@Composable
+private fun HtmlDialog(viewer: Viewer, target: FileTarget, session: Session, source: () -> Unit) {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val scope = rememberCoroutineScope()
+    var opening by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val close = { viewer.current = null }
+
+    fun open() {
+        if (opening) return
+        opening = true
+        error = null
+        scope.launch {
+            try {
+                val client = viewer.client
+                val result = client.preview(session, target.file.path, false, completeHtml = true)
+                when {
+                    result is FileResult.Failed -> error = result.reason
+                    result !is FileResult.Ready || result.truncated ->
+                        error = "Incomplete HTML file. Update the server or open the source."
+                    else -> {
+                        val intent = withContext(Dispatchers.IO) { context.htmlIntent(result.bytes) }
+                        if (
+                            target.session(client) == null ||
+                                client.readOnly ||
+                                client.hosts.current !== client ||
+                                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                        ) return@launch
+                        context.openHtml(intent)
+                        close()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                error = "Could not open this file. Try View source or install an HTML viewer."
+            } finally {
+                opening = false
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text("Open HTML in browser?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(target.file.name, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+                Text(viewer.client.name + " · " + session.title)
+                Text(
+                    "Only open files you trust. The browser or HTML viewer can run scripts and " +
+                        "load external content. Linked project files are not included."
+                )
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (opening) LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = source, enabled = !opening) { Text("View source") }
+                TextButton(onClick = close) { Text("Cancel") }
+            }
+        },
+        confirmButton = {
+            Button(enabled = !opening, onClick = ::open) { Text("Open browser") }
+        },
+    )
 }
 
 @Composable
@@ -524,7 +599,7 @@ private fun PdfDocument(bytes: ByteArray) {
 }
 
 private val codeExtensions =
-    "kt kts java js jsx mjs cjs ts tsx py go rs c cpp cc h hpp swift rb sh sql json xml yaml yml html css scss toml ini cfg diff patch"
+    "kt kts java js jsx mjs cjs ts tsx py go rs c cpp cc h hpp swift rb sh sql json xml yaml yml html htm css scss toml ini cfg diff patch"
         .split(" ")
         .toSet()
 

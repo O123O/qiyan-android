@@ -372,6 +372,54 @@ class FlowTest {
                 file.delete()
             }
         }
+        val html = "<h1>QiYan browser fixture</h1>"
+        previewUpload("example.HTML", html)
+        awaitText("Open HTML in browser?")
+        ui.onNodeWithText("View source").performClick()
+        ui.waitUntil(10000) { ui.onAllNodesWithTag("file-code").fetchSemanticsNodes().isNotEmpty() }
+        tap("Close preview")
+        val handoff = context.htmlIntent(html.toByteArray())
+        assertEquals(android.content.Intent.ACTION_VIEW, handoff.action)
+        assertEquals(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION, handoff.flags)
+        assertEquals("text/html", handoff.type)
+        assertEquals("content", handoff.data?.scheme)
+        assertEquals(context.packageName + ".html", handoff.data?.authority)
+        assertNull(handoff.extras)
+        assertFalse(handoff.dataString!!.contains("example.HTML"))
+        assertEquals(html, context.contentResolver.openInputStream(handoff.data!!)!!.bufferedReader().use { it.readText() })
+        val cached = java.io.File(context.cacheDir, "html-shares/" + handoff.data!!.lastPathSegment)
+        assertTrue(cached.setLastModified(1))
+        assertThrows(java.io.FileNotFoundException::class.java) {
+            context.contentResolver.openInputStream(handoff.data!!)?.close()
+        }
+        repeat(5) { context.htmlIntent(html.toByteArray()) }
+        assertFalse(cached.exists())
+        assertTrue(cached.parentFile!!.listFiles()!!.size <= 4)
+        // Only launch an external app on a disposable AOSP emulator configured for this test.
+        if (InstrumentationRegistry.getArguments().getString("htmlViewer") == "1") {
+            previewUpload("report.htm", "<!--" + "x".repeat(140000) + "-->" + html)
+            awaitText("Open HTML in browser?")
+            ui.onNodeWithText("Open browser").performClick()
+            val automation = inst.uiAutomation
+            fun rendered(node: android.view.accessibility.AccessibilityNodeInfo): Boolean {
+                if (node.text?.toString() == "QiYan browser fixture") return true
+                return (0 until node.childCount).any { node.getChild(it)?.let(::rendered) == true }
+            }
+            ui.waitUntil(15000) {
+                val window = automation.rootInActiveWindow
+                if (window?.packageName?.toString() == "com.android.htmlviewer")
+                    rendered(window)
+                else {
+                    var choice = window?.findAccessibilityNodeInfosByText("HTML Viewer")?.firstOrNull()
+                    while (choice != null && !choice.isClickable) choice = choice.parent
+                    choice?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+                    false
+                }
+            }
+            automation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+            awaitText("Trace")
+            ui.waitUntil(8000) { client.online }
+        }
         val code = "val total = 42"
         previewUpload("sample.kt", code)
         ui.waitUntil(10000) { ui.onAllNodesWithTag("file-code").fetchSemanticsNodes().isNotEmpty() }
@@ -445,6 +493,71 @@ class FlowTest {
     }
 
     @Test
+    fun blockedSendExplainsWhyAndNeverQueuesTheDraft() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val ctx = inst.targetContext
+        if (android.os.Build.VERSION.SDK_INT >= 37)
+            inst.uiAutomation.grantRuntimePermission(ctx.packageName, LOCAL)
+        pair("control")
+        val client = ctx.hosts.current!!
+        val screen = ui.activity.screen
+        ui.onNodeWithText("mobile").performClick()
+        awaitText("Trace")
+        tap("Send")
+        ui.onNodeWithText("Type a message or attach an image.").assertIsDisplayed()
+        val draft = "Send only after a second tap " + java.util.UUID.randomUUID()
+        ui.onNodeWithTag("composer").performTextInput(draft)
+        ui.onNodeWithText("Type a message or attach an image.").assertDoesNotExist()
+        val pending = PastedImage(java.io.File(ctx.cacheDir, "pending-fixture"), null)
+        ui.runOnIdle { client.editor!!.images.add(pending) }
+        tap("Send")
+        ui.onNodeWithText("Wait for the images to finish loading.").assertIsDisplayed()
+        ui.runOnIdle {
+            assertNull(client.editor!!.submission)
+            client.editor!!.remove(pending)
+        }
+        ui.onNodeWithText("Wait for the images to finish loading.").assertDoesNotExist()
+        // Invoke the rendered action in the same frame as a disconnect.
+        val send = ui.onNodeWithContentDescription("Send").fetchSemanticsNode()
+            .config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
+        ui.runOnIdle {
+            screen.stop()
+            send()
+        }
+        ui.onNodeWithText("Offline. Check your connection or VPN.").assertIsDisplayed()
+        ui.runOnIdle { screen.start() }
+        ui.waitUntil(8000) { client.online && !client.loading }
+        // Drop the live socket with a longer backoff than the test timeout. Only
+        // the Reconnect button can now restore the connection within the deadline.
+        ui.runOnIdle {
+            val fields = Client::class.java
+            fields.getDeclaredField("backoff").apply { isAccessible = true }.setLong(client, 30)
+            val socket = fields.getDeclaredField("socket").apply { isAccessible = true }.get(client)
+            (socket as WebSocket).cancel()
+        }
+        ui.waitUntil(5000) { !client.online }
+        tap("Send")
+        ui.onNodeWithText("Offline. Check your connection or VPN.").assertIsDisplayed()
+        ui.onNodeWithText("Reconnect").assertIsDisplayed().performClick()
+        ui.runOnIdle {
+            assertEquals(draft, client.draft)
+            assertNull(client.editor!!.submission)
+            assertFalse(client.sending)
+        }
+        ui.waitUntil(8000) { client.online && !client.loading }
+        ui.onNodeWithText("Reconnect").assertDoesNotExist()
+        ui.runOnIdle {
+            assertEquals(draft, client.draft)
+            assertNull(client.editor!!.submission)
+            assertFalse(client.rows.any { it.body.contains(draft) })
+        }
+        tap("Send")
+        ui.waitUntil(8000) { client.rows.any { it.body == "All done. " + draft } }
+        ui.runOnIdle { client.disconnect() }
+        awaitText("Link to QiYan")
+    }
+
+    @Test
     fun backgroundLifetime() {
         val inst = InstrumentationRegistry.getInstrumentation()
         val ctx = inst.targetContext
@@ -493,6 +606,22 @@ class FlowTest {
         ui.waitUntil(5000) { app.monitor != null }
         scenario.moveToState(stopped)
         assertTrue("Monitor should still be online", client.online)
+        inst.runOnMainSync {
+            val chat = client.selected!!
+            app.lock(true)
+            val intent = android.content.Intent().putExtra("server", client.route)
+                .putExtra("conversation", chat.key).putExtra("mapping", "old-worker")
+            screen.open(intent, gated = true)
+            assertSame(chat, client.selected)
+            assertNull(client.error)
+            // Model the successful authentication callback after a reassignment.
+            screen.start()
+            assertNull(client.selected)
+            assertNotNull(client.error)
+            screen.stop()
+            app.lock(false)
+            client.select(chat)
+        }
         assertFalse("Monitoring must not stream a hidden chat", client.streaming)
         inst.runOnMainSync { app.watch(false) }
         inst.waitForIdleSync()
@@ -565,12 +694,33 @@ class FlowTest {
         awaitText("Draft on Home")
         val manager = ctx.getSystemService(android.app.NotificationManager::class.java)
         // Two generic pushes with the same event ID must survive independently.
+        ui.runOnIdle { app.lock(true) }
         val event = java.util.UUID.randomUUID().toString()
         for (client in listOf(home, office)) {
             ctx.prefs("cloud", client.route).edit().putBoolean("optIn", true).apply()
             showCloudAlert(ctx, mapOf("event" to event, "route" to client.route))
         }
         ui.waitUntil(5000) { manager.activeNotifications.count { it.id == CLOUD_ID } == 2 }
+        // The same nickname on another server must not resolve to the conversation on screen.
+        ui.runOnIdle {
+            val worker = office.sessions.single { it.key == "worker:mobile" }
+            postCloudAlert(
+                app,
+                office.route,
+                Credentials(ctx, office.route).identity()!!,
+                null,
+                java.util.UUID.randomUUID().toString(),
+                Preview(worker.key, "turn-finished", "Disabled preview", worker.mapping),
+            )
+        }
+        val officeTag = "${office.route}/worker:mobile"
+        ui.waitUntil(5000) { manager.activeNotifications.any { it.tag == officeTag } }
+        val basic = manager.activeNotifications.first { it.tag == officeTag }.notification
+        assertEquals("Work · mobile", basic.extras.getString(android.app.Notification.EXTRA_TITLE))
+        assertEquals("Task finished", basic.extras.getString(android.app.Notification.EXTRA_TEXT))
+        assertNull(basic.extras.getCharSequence(android.app.Notification.EXTRA_BIG_TEXT))
+        assertTrue(basic.actions.isNullOrEmpty())
+        assertEquals(basic.contentIntent, basic.publicVersion.contentIntent)
         ui.runOnIdle { office.push.stop() }
         ui.waitUntil(5000) {
             manager.activeNotifications.filter { it.id == CLOUD_ID }.singleOrNull()?.tag ==
@@ -598,18 +748,22 @@ class FlowTest {
             manager.activeNotifications
                 .first { it.tag == "${office.route}/worker:mobile" }
                 .notification
-        assertEquals("Work · QiYan", note.extras.getString(android.app.Notification.EXTRA_TITLE))
+        assertEquals("Work · mobile", note.extras.getString(android.app.Notification.EXTRA_TITLE))
         assertEquals(
-            "New activity · Open QiYan to review",
+            "Task finished",
             note.extras.getString(android.app.Notification.EXTRA_TEXT),
         )
         assertTrue(note.actions.isNullOrEmpty())
         ui.onNodeWithText("mobile").performClick()
         awaitText("Draft on Home")
-        note.contentIntent.send()
+        assertEquals(note.contentIntent, basic.contentIntent)
+        basic.publicVersion.contentIntent.send()
         awaitText("Read-only device")
         assertSame(office, app.current)
-        ui.runOnIdle { office.alerts.mute("worker:mobile", true) }
+        ui.runOnIdle {
+            app.lock(false)
+            office.alerts.mute("worker:mobile", true)
+        }
         assertTrue(home.alerts.muted.isEmpty())
         tap("Back")
         admin("revoke", b)
@@ -656,6 +810,9 @@ class FlowTest {
         val store = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         assertNull(store.getKey(stored.alias, null).encoded)
         val active = (context.applicationContext as QiYanApp).current!!
+        val prefs = context.prefs("alerts", active.route)
+        prefs.edit().putBoolean("previews", true).apply()
+        assertFalse(Alerts(context.hosts, active.route).previews)
         ui.runOnIdle { active.connect() }
         awaitText("Online")
         tap("Connection settings")
@@ -702,7 +859,7 @@ class FlowTest {
         val encoder = java.util.Base64.getUrlEncoder().withoutPadding()
         stored.installAlertKey(encoder.encodeToString(raw))
         assertNull(store.getKey(stored.alertAlias(), null).encoded)
-        fun packet(): Map<String, String> {
+        fun packet(mapping: String? = "mapping"): Map<String, String> {
             val uuid = java.util.UUID.randomUUID().toString()
             val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(
@@ -713,6 +870,7 @@ class FlowTest {
             val json =
                 JSONObject()
                     .put("key", "worker:mobile")
+                    .put("mappingId", mapping)
                     .put("kind", "turn-finished")
                     .put("preview", "A".repeat(170))
                     .toString()
@@ -721,6 +879,17 @@ class FlowTest {
             return mapOf("box" to box, "event" to uuid)
         }
         val alert = packet()
+        showCloudAlert(context, alert + ("box" to "corrupt"))
+        assertFalse(cloud.getString("recent", "").orEmpty().contains(alert.getValue("event")))
+        val legacy = packet(null)
+        val detail = stored.preview(legacy.getValue("event"), legacy.getValue("box"))!!
+        assertNull(detail.mapping)
+        val oldAlert = conversationAlert(context.hosts, active.route, detail, true).build()
+        assertEquals(generic.contentIntent, oldAlert.contentIntent)
+        stored.installAlertKey(encoder.encodeToString(raw))
+        store.deleteEntry(stored.alertAlias())
+        stored.installAlertKey(encoder.encodeToString(raw))
+        assertEquals("mapping", stored.preview(alert.getValue("event"), alert.getValue("box"))?.mapping)
         assertNull(stored.preview(java.util.UUID.randomUUID().toString(), alert.getValue("box")))
         showCloudAlert(context, alert)
         ui.waitUntil(5000) {
@@ -733,7 +902,7 @@ class FlowTest {
                 .first { it.tag == "${active.route}/worker:mobile" && it.id == 55 }
                 .notification
         assertEquals(
-            "mobile · Task finished",
+            "${active.name} · mobile · Task finished",
             rich.extras.getString(android.app.Notification.EXTRA_TITLE),
         )
         assertEquals(
@@ -741,26 +910,55 @@ class FlowTest {
             rich.extras.getString(android.app.Notification.EXTRA_TEXT),
         )
         assertEquals(
-            "QiYan",
+            "${active.name} · mobile",
             rich.publicVersion.extras.getString(android.app.Notification.EXTRA_TITLE),
         )
+        assertTrue(
+            rich.visibility == android.app.Notification.VISIBILITY_PRIVATE ||
+                rich.visibility == android.app.Notification.VISIBILITY_SECRET
+        )
+        assertEquals(rich.contentIntent, rich.publicVersion.contentIntent)
+        assertNull(rich.publicVersion.extras.getCharSequence(android.app.Notification.EXTRA_BIG_TEXT))
+        assertEquals(
+            "New activity · Open QiYan to review",
+            rich.publicVersion.extras.getString(android.app.Notification.EXTRA_TEXT),
+        )
         ui.runOnIdle { active.alerts.lock(true) }
+        ui.waitUntil(5000) { manager.activeNotifications.none { it.id == CLOUD_ID } }
         showCloudAlert(context, packet())
         ui.waitUntil(5000) {
             val delivered = manager.activeNotifications.filter { it.id == CLOUD_ID }
-            delivered.singleOrNull()?.tag == "${active.route}/"
+            delivered.singleOrNull()?.tag == "${active.route}/worker:mobile"
         }
+        val gated = manager.activeNotifications.first { it.id == CLOUD_ID }.notification
+        assertEquals("A".repeat(159) + "…", gated.extras.getString(android.app.Notification.EXTRA_TEXT))
+        assertTrue(gated.actions.isNullOrEmpty())
+        assertTrue(gated.publicVersion.actions.isNullOrEmpty())
+        assertEquals(rich.contentIntent, gated.contentIntent)
+        ui.runOnIdle {
+            active.alerts.receive(
+                JSONObject(
+                    """{"alertCursor":"test","kind":"turn-finished","preview":"Private reply",
+                    "conversation":{"kind":"worker","nickname":"mobile"}}"""
+                ),
+                active.sessions,
+            )
+        }
+        ui.waitUntil(5000) {
+            manager.activeNotifications.any { it.id == 53 && it.tag == "${active.route}/worker:mobile" }
+        }
+        val live = manager.activeNotifications.first { it.id == 53 }.notification
+        assertEquals("Private reply", live.extras.getString(android.app.Notification.EXTRA_TEXT))
+        assertTrue(live.actions.isNullOrEmpty())
+        assertEquals(gated.contentIntent, live.contentIntent)
         assertEquals(
-            "QiYan",
-            manager.activeNotifications
-                .first { it.id == 55 }
-                .notification
-                .extras
-                .getString(android.app.Notification.EXTRA_TITLE),
+            "New activity · Open QiYan to review",
+            live.publicVersion.extras.getString(android.app.Notification.EXTRA_TEXT),
         )
         ui.runOnIdle {
             active.alerts.lock(false)
             active.alerts.mute("worker:mobile", true)
+            active.alerts.cursor = ""
         }
         showCloudAlert(context, packet())
         assertFalse(manager.activeNotifications.any { it.id == 55 && it.tag != "${active.route}/" })
