@@ -27,6 +27,13 @@ internal fun Context.serverTitle(route: String, title: String): String {
 }
 
 class QiYanApp : Application() {
+    internal val recent = RecentChats()
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        recent.clear()
+    }
+
     private val index by lazy { getSharedPreferences("servers", MODE_PRIVATE) }
 
     private fun uuid() = UUID.randomUUID().toString()
@@ -62,7 +69,7 @@ class QiYanApp : Application() {
 
     fun foreground(value: Boolean) {
         foreground = value
-        current?.presence(value)
+        if (value) current?.becameVisible() else current?.presence()
     }
 
     fun interact() {
@@ -138,6 +145,7 @@ class QiYanApp : Application() {
 
     fun release() {
         if (--owners != 0) return
+        recent.clear()
         clients.forEach { it.dispose() }
         clients = emptyList()
         current = null
@@ -150,9 +158,13 @@ class QiYanApp : Application() {
         val previous = current
         current = client
         if (previous !== client) {
-            previous?.presence()
+            client.restoreRecent()
+            if (previous != null && previous in clients) {
+                previous.park()
+                previous.presence()
+            }
             reconcile()
-            client.presence(foreground)
+            if (foreground) client.becameVisible() else client.presence()
         }
         if (client.route in routes) index.edit { putString("active", client.route) }
         monitor?.refresh()
@@ -202,6 +214,7 @@ class QiYanApp : Application() {
         if (client !in clients) return
         val id = client.route
         if (naming == client) naming = null
+        recent.retain(id, emptyMap())
         routes = routes - id
         index.edit {
             putString("routes", routes.joinToString(","))
@@ -224,10 +237,11 @@ class QiYanApp : Application() {
         val id = intent.getStringExtra("server") ?: return
         val destination = client(id)?.takeIf { id in routes } ?: return
         naming = null
-        activate(destination)
+        // Choose the chat before activation can resubscribe a different saved selection.
         val key = intent.getStringExtra("conversation")
         if (key == null) destination.select(null)
         else destination.openFromNotification(key, intent.getStringExtra("mapping"))
+        activate(destination)
     }
 
     fun lock(value: Boolean) {

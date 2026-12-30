@@ -11,6 +11,27 @@ class TimelineTest {
     private val events = examples("events")
 
     @Test
+    fun cachedRowsRequireAnExactMatchInsideAnAtomicReset() {
+        val timeline = Timeline()
+        val reuse = events.getJSONObject(events.length() - 1).put("seq", 2)
+        val revision = reuse.getString("revision")
+        val row = Row(events.getJSONObject(6).getJSONObject("row"), revision).copy(state = "complete")
+        val cached = listOf(row, row.copy(id = "removed", revision = "old"))
+        assertTrue(timeline.apply(events.getJSONObject(5)))
+        assertFalse(timeline.apply(reuse))
+        assertFalse(timeline.apply(reuse, listOf(row.copy(state = "streaming"))))
+        assertTrue(timeline.apply(reuse, cached))
+        assertTrue(timeline.rows().isEmpty())
+        assertTrue(timeline.apply(events.getJSONObject(7)))
+        assertSame(row, timeline.rows().single())
+        assertFalse(timeline.apply(reuse.put("seq", 4), cached))
+        assertTrue(timeline.apply(events.getJSONObject(8)))
+        assertTrue(timeline.rows().single().revision.isEmpty())
+        assertTrue(timeline.apply(events.getJSONObject(6).put("seq", 5).put("revision", "invalid")))
+        assertTrue(timeline.rows().single().revision.isEmpty())
+    }
+
+    @Test
     fun sharedFixtures() {
         val list = events.getJSONObject(1).getJSONArray("conversations").sessions()
         assertEquals(listOf("qiyan", "worker:mobile"), list.map { it.key })
@@ -114,6 +135,24 @@ class TimelineTest {
         assertTrue(timeline.apply(events.getJSONObject(8).put("seq", 5)))
         assertEquals("Hello world", timeline.rows().single().body)
         assertFalse(timeline.apply(events.getJSONObject(8).put("seq", 6).put("id", "missing")))
+    }
+
+    @Test
+    fun streamingBurstsKeepSequenceAndRespectCorrectionsBeforeDisplay() {
+        val timeline = Timeline()
+        for (i in 5..7) assertTrue(timeline.apply(events.getJSONObject(i)))
+        val initial = timeline.rows().single()
+        val append = events.getJSONObject(8)
+        for (n in 4..103) assertTrue(timeline.apply(append.put("seq", n)))
+        assertEquals(103L, timeline.seq)
+        assertFalse(timeline.apply(append.put("seq", 105)))
+        assertEquals("Hello" + " world".repeat(100), timeline.rows().single().body)
+        assertEquals("Hello", initial.body)
+        assertTrue(timeline.apply(append.put("seq", 104)))
+        val final = events.getJSONObject(6).put("seq", 105)
+        final.getJSONObject("row").put("body", "Corrected").put("state", "complete")
+        assertTrue(timeline.apply(final))
+        assertEquals("Corrected", timeline.rows().single().body)
     }
 
     @Test

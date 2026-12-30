@@ -9,10 +9,13 @@ internal class Draft(val text: String) {
     val clientId by lazy(LazyThreadSafetyMode.NONE) { UUID.randomUUID().toString() }
 }
 
-// Keep the server's nickname order within each group as activity timestamps change.
+internal val Session.listTime: Long
+    get() = if (status == "working") activityAt else replyAt ?: activityAt
+
+// Stable sorting preserves nickname order for working sessions and tied or unknown replies.
 internal fun List<Session>.projectWorkers(): List<Session> {
     val (working, others) = filter { it.worker }.partition { it.status == "working" }
-    return working + others
+    return working + others.sortedByDescending { it.listTime }
 }
 
 internal fun Session.matches(current: Session?) =

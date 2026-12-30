@@ -31,6 +31,7 @@ data class Session(
     val goalStatus: String,
     val activityAt: Long,
     val turn: String = "",
+    val replyAt: Long? = null,
 ) {
     val worker
         get() = key.startsWith("worker:")
@@ -67,8 +68,15 @@ fun JSONArray.sessions() =
             goal?.optString("status").orEmpty(),
             o.optLong("lastActivityAt"),
             o.optString("activeTurnId"),
+            o.replyTime(),
         )
     }
+
+// Zero means no reply yet. Older servers omit the field entirely.
+private fun JSONObject.replyTime() = if (isNull("lastReplyAt")) null else getLong("lastReplyAt")
+
+internal fun Session.withActivity(event: JSONObject) =
+    copy(activityAt = event.getLong("at"), replyAt = event.replyTime() ?: replyAt)
 
 fun JSONObject.traceText(): String {
     val entries = getJSONArray("entries")
@@ -87,10 +95,9 @@ data class Row(
     val author: String,
     val at: Long,
     val status: String,
+    val revision: String = "",
 ) {
-    constructor(
-        o: JSONObject
-    ) : this(
+    constructor(o: JSONObject, revision: String = "") : this(
         o.getString("id"),
         o.getString("order"),
         o.getString("body"),
@@ -100,8 +107,11 @@ data class Row(
         o.optString("author"),
         o.optLong("at"),
         o.optString("turnStatus"),
+        revision,
     )
 }
+
+private val revisionPattern = Regex("[A-Za-z0-9+/]{43}=")
 
 private fun JSONObject.cursor() =
     if (optBoolean("hasOlder") && !isNull("olderCursor")) getString("olderCursor") else null
@@ -125,7 +135,23 @@ class Timeline {
     val resetting
         get() = reset != null
 
-    fun rows() = data.values.sortedBy { it.order }
+    // Keep deltas separate until display, so each token does not copy a growing answer.
+    private val appends = mutableMapOf<String, StringBuilder>()
+
+    private fun flushAppends() {
+        if (appends.isEmpty()) return
+        val target = reset ?: data
+        for ((id, text) in appends) {
+            val row = target.getValue(id)
+            target[id] = row.copy(body = row.body + text, revision = "")
+        }
+        appends.clear()
+    }
+
+    fun rows(): List<Row> {
+        flushAppends()
+        return data.values.sortedBy { it.order }
+    }
 
     fun older(page: JSONObject) {
         val items = page.getJSONArray("rows")
@@ -136,7 +162,7 @@ class Timeline {
         cursor = page.cursor()
     }
 
-    fun apply(event: JSONObject): Boolean {
+    fun apply(event: JSONObject, cached: List<Row> = emptyList()): Boolean {
         val type = event.getString("type")
         if (type == "state") {
             val tasks = event.optJSONObject("tasks")
@@ -159,11 +185,13 @@ class Timeline {
         val id = event.optString("id")
         when (type) {
             "reset-begin" -> {
+                flushAppends()
                 reset = mutableMapOf()
                 from = if (event.isNull("from")) null else event.getString("from")
                 nextCursor = event.cursor()
             }
             "reset-end" -> {
+                flushAppends()
                 val replacement = reset ?: return false
                 val lower = from
                 // A replay overflow can skip more than one page. Only the page boundary
@@ -180,12 +208,27 @@ class Timeline {
                 if (paged.isEmpty()) cursor = nextCursor
                 reset = null
             }
-            "upsert" -> Row(event.getJSONObject("row")).let { target[it.id] = it }
-            "append" ->
-                target[id]?.let { target[id] = it.copy(body = it.body + event.getString("text")) }
-                    ?: return false
-            "reorder" -> target[id]?.let { target[id] = it.copy(order = event.getString("order")) }
+            "reuse" -> {
+                val revision = event.optString("revision")
+                if (reset == null || revision.isEmpty()) return false
+                val row = cached.singleOrNull { it.revision == revision } ?: return false
+                if (row.state != "complete" || row.id in target) return false
+                target[row.id] = row
+            }
+            "upsert" -> {
+                val version = event.optString("revision").takeIf(revisionPattern::matches).orEmpty()
+                val row = Row(event.getJSONObject("row"), version)
+                appends.remove(row.id)
+                target[row.id] = row
+            }
+            "append" -> {
+                if (id !in target) return false
+                appends.getOrPut(id) { StringBuilder() }.append(event.getString("text"))
+            }
+            "reorder" ->
+                target[id]?.let { target[id] = it.copy(order = event.getString("order"), revision = "") }
             "remove" -> {
+                appends.remove(id)
                 target.remove(id)
                 paged.remove(id)
             }

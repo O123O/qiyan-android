@@ -13,6 +13,7 @@ import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 
 enum class Link {
@@ -86,6 +87,9 @@ class Client(private val app: QiYanApp, val route: String) {
         private set
 
     var rows by mutableStateOf(emptyList<Row>())
+        private set
+
+    var showingCache by mutableStateOf(false)
         private set
 
     var history by mutableStateOf(false)
@@ -335,6 +339,15 @@ class Client(private val app: QiYanApp, val route: String) {
     private var heartbeat: Job? = null
     private var pendingInteraction = false
 
+    internal fun becameVisible() {
+        // A hidden server may be waiting minutes. Leave active logins and sockets alone.
+        if (backoff > 30 && reconnect?.isActive == true) {
+            backoff = 1
+            connect()
+        }
+        presence(true)
+    }
+
     fun presence(interacted: Boolean = false) {
         val visible = app.visible(this)
         if (!visible) pendingInteraction = false else if (interacted) pendingInteraction = true
@@ -440,23 +453,47 @@ class Client(private val app: QiYanApp, val route: String) {
             return
         }
         val target = sessions.find { it.key == key && (mapping == null || it.mapping == mapping) }
+        if (target != null && target.matches(selected) && streaming) return
         select(target)
         if (target == null) error = "Conversation is no longer available."
     }
 
-    fun select(session: Session?) {
-        pendingOpen = null
-        if (session != null) drafts.getOrPut(session.key) { EditorDraft() }
-        selected = session
+    // Keep a detached preview only. Never save a revoked or reassigned conversation.
+    internal fun park() {
+        val old = selected
+        if (old != null && rows.isNotEmpty() && sessions.any { old.matches(it) })
+            app.recent.save(route, old, rows)
+        if (app.current !== this && requested.isNotEmpty()) {
+            if (online) socket?.send("""{"type":"unsubscribe"}""")
+            requested = ""
+        }
         rendering?.cancel()
         timeline = Timeline()
         subscription = ""
-        loading = session != null
+        loading = old != null
         history = false
         status = ""
         trace = null
-        error = null
         rows = emptyList()
+        showingCache = false
+    }
+
+    internal fun restoreRecent() {
+        val session = selected ?: return
+        if (app.current !== this || rows.isNotEmpty() || !sessions.any { session.matches(it) })
+            return
+        rows = app.recent.take(route, session)
+        showingCache = rows.isNotEmpty()
+    }
+
+    fun select(session: Session?) {
+        pendingOpen = null
+        park()
+        if (session != null) drafts.getOrPut(session.key) { EditorDraft() }
+        selected = session
+        loading = session != null
+        error = null
+        restoreRecent()
         if (online) {
             subscribe()
             presence()
@@ -473,7 +510,15 @@ class Client(private val app: QiYanApp, val route: String) {
             return
         }
         requested = session.key
-        val cmd = JSONObject().put("type", "subscribe").put("conversation", session.conversation())
+        if (showingCache) loading = true
+        val cached = JSONArray()
+        if (showingCache) for (row in rows) if (row.revision.isNotEmpty()) cached.put(row.revision)
+        val cmd =
+            JSONObject()
+                .put("type", "subscribe")
+                .put("conversation", session.conversation())
+                .put("historyLimit", HISTORY_PAGE)
+                .put("cached", cached)
         if (subscription.isNotEmpty())
             cmd.put(
                 "resume",
@@ -507,6 +552,7 @@ class Client(private val app: QiYanApp, val route: String) {
                 link = Link.Online
                 val next = e.getJSONArray("conversations").sessions()
                 val mappings = next.associate { it.key to it.mapping }
+                app.recent.retain(route, mappings)
                 for (previous in sessions) if (mappings[previous.key] != previous.mapping)
                     drafts.remove(previous.key)?.clear()
                 sessions = next
@@ -526,7 +572,7 @@ class Client(private val app: QiYanApp, val route: String) {
             "activity" -> {
                 val key = e.getJSONObject("conversation").key()
                 sessions = sessions.map {
-                    if (it.key == key) it.copy(activityAt = e.getLong("at")) else it
+                    if (it.key == key) it.withActivity(e) else it
                 }
             }
             "attention" -> alerts.receive(e, sessions)
@@ -556,12 +602,21 @@ class Client(private val app: QiYanApp, val route: String) {
                     timeline = Timeline()
                     trace = null
                     rows = emptyList()
+                    showingCache = false
                     loading = true
                 }
             else -> {
                 if (subscription.isEmpty() || e.optString("subscriptionId") != subscription) return
-                if (!timeline.apply(e)) {
+                if (!timeline.apply(e, if (showingCache) rows else emptyList())) {
                     subscription = ""
+                    if (showingCache) {
+                        // Ask for a clean snapshot on the same authenticated socket.
+                        rows = emptyList()
+                        showingCache = false
+                        loading = true
+                        subscribe()
+                        return
+                    }
                     close()
                     retry()
                     return
@@ -571,8 +626,16 @@ class Client(private val app: QiYanApp, val route: String) {
                     if (e.getString("type") == "reset-end") {
                         pageRequest++
                         loading = false
+                        if (showingCache) {
+                            history = timeline.cursor != null
+                            rows = timeline.rows()
+                            showingCache = false
+                            return
+                        }
                     }
-                    renderSoon()
+                    // Live edits can precede reset-begin. Preserve the exact rows offered
+                    // to the server until the reset commits, while still applying edits.
+                    if (!showingCache) renderSoon(streamingText = e.getString("type") == "append")
                 }
             }
         }
@@ -580,10 +643,10 @@ class Client(private val app: QiYanApp, val route: String) {
 
     // Coalesce a burst of deltas into one display update. Protocol sequence
     // accounting is synchronous even when the display skips intermediate frames.
-    private fun renderSoon() {
+    private fun renderSoon(streamingText: Boolean) {
         if (rendering?.isActive == true) return
         rendering = clientScope.launch {
-            delay(16)
+            delay(if (streamingText) 48L else 16L)
             if (!timeline.resetting) {
                 history = timeline.cursor != null
                 rows = timeline.rows()

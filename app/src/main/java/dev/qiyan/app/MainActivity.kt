@@ -154,7 +154,10 @@ class MainActivity : ComponentActivity() {
         prompts.reset()
         unlockError = null
         gated = client.alerts.locked
-        if (gated) client.hosts.foreground(false)
+        if (gated) {
+            client.hosts.foreground(false)
+            screen.stop()
+        }
     }
 
     private val screenEvents =
@@ -176,7 +179,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        screen.start()
+        if (!gated || !client.alerts.locked) screen.start()
         ContextCompat.registerReceiver(
             this,
             screenEvents,
@@ -249,6 +252,8 @@ class MainActivity : ComponentActivity() {
                         ) {
                             if (!prompts.finish(signal) || !deviceReady()) return
                             gated = false
+                            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+                                screen.start()
                             if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
                                 client.hosts.foreground(true)
                         }
@@ -373,7 +378,8 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                         val active = client.selected
-                                        if (active == null) Conversations(client)
+                                        val projectScroll = rememberLazyListState()
+                                        if (active == null) Conversations(client, projectScroll)
                                         else
                                             key(active.key, active.mapping) {
                                                 SlideIn { Chat(client, active) }
@@ -424,7 +430,7 @@ private fun Status(status: String) {
 }
 
 @Composable
-private fun Conversations(client: Client) {
+private fun Conversations(client: Client, projectScroll: LazyListState) {
     var settings by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     if (settings) SettingsSheet(client) { settings = false }
@@ -488,6 +494,7 @@ private fun Conversations(client: Client) {
                         it.provider.contains(query, true)
                 }
             LazyColumn(
+                state = projectScroll,
                 contentPadding =
                     PaddingValues(start = 18.dp, end = 18.dp, top = 6.dp, bottom = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -636,7 +643,7 @@ private fun Conversations(client: Client) {
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        session.activityAt.shortTime(),
+                                        remember(session.listTime) { session.listTime.shortTime() },
                                         fontSize = 12.sp,
                                         color = muted,
                                     )
@@ -694,7 +701,7 @@ private fun Chat(client: Client, s: Session) {
             scroll.firstVisibleItemIndex == 0 && scroll.firstVisibleItemScrollOffset < 60
         }
     }
-    val last = client.rows.lastOrNull()?.id
+    val last by remember(client) { derivedStateOf { client.rows.lastOrNull()?.id } }
     // In reverse layout the previous first row is anchored by key. Even a single
     // frame can insert several rows, so remember whether the reader was following.
     var follow by remember { mutableStateOf(true) }
@@ -725,7 +732,10 @@ private fun Chat(client: Client, s: Session) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    if (client.lookupFailed) "Cannot resolve server name"
+                    if (client.showingCache && !client.online) "${client.name} · Cached · Reconnecting…"
+                    else if (client.showingCache && !client.loading) "${client.name} · Cached · Refresh failed"
+                    else if (client.showingCache) "${client.name} · Cached · Updating…"
+                    else if (client.lookupFailed) "Cannot resolve server name"
                     else if (!client.online) "Reconnecting…"
                     else
                         listOf(client.name, s.status, s.model.ifBlank { s.provider }, s.effort)
@@ -736,7 +746,7 @@ private fun Chat(client: Client, s: Session) {
                     maxLines = 1,
                 )
             }
-            if (client.error != null || !client.online)
+            if (client.error != null || !client.online || (client.showingCache && !client.loading))
                 IconButton(onClick = client::refresh) {
                     Icon(Icons.Default.Refresh, "Refresh conversation")
                 }
@@ -767,7 +777,7 @@ private fun Chat(client: Client, s: Session) {
                 GoalSummary(s, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp))
             }
         Box(Modifier.weight(1f).fillMaxWidth().background(colors.surfaceContainer)) {
-            if (client.rows.isEmpty()) {
+            if (last == null) {
                 if (client.loading) CircularProgressIndicator(Modifier.align(Alignment.Center))
                 else if (client.error != null)
                     TextButton(
@@ -817,7 +827,7 @@ private fun Chat(client: Client, s: Session) {
                 Modifier.padding(start = 18.dp, top = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                Glyph(Symbol.Clock, size = 14, tint = muted)
                 Text(
                     client.status,
                     Modifier.padding(horizontal = 10.dp),
@@ -917,6 +927,7 @@ internal fun Paragraph(
 @Composable
 private fun Composer(client: Client, s: Session, onSend: () -> Unit) {
     val editor = client.editor ?: return
+    val hasText by remember(editor) { derivedStateOf { editor.field.text.isNotBlank() } }
     Surface(
         Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
         color = colors.surfaceContainer,
@@ -944,7 +955,7 @@ private fun Composer(client: Client, s: Session, onSend: () -> Unit) {
                         TextStyle(fontSize = 16.sp, lineHeight = 24.sp, color = colors.onSurface),
                     decorator = { field ->
                         Box {
-                            if (client.draft.isEmpty())
+                            if (editor.field.text.isEmpty())
                                 Text(
                                     "Message ${s.title}",
                                     color = muted,
@@ -961,7 +972,7 @@ private fun Composer(client: Client, s: Session, onSend: () -> Unit) {
                             !client.uploading &&
                             !client.sending &&
                             editor.pending == 0 &&
-                            (client.draft.isNotBlank() || editor.images.isNotEmpty()),
+                            (hasText || editor.images.isNotEmpty()),
                     onClick = onSend,
                     colors =
                         IconButtonDefaults.filledIconButtonColors(
@@ -1042,7 +1053,9 @@ private fun Bubble(
                 ) {
                     Row(
                         Modifier.clip(CircleShape)
-                            .clickable(enabled = client.online) { client.showTrace(s, row.turn) }
+                            .clickable(enabled = client.online && !client.showingCache) {
+                                client.showTrace(s, row.turn)
+                            }
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {

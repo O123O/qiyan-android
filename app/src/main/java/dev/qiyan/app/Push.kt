@@ -41,6 +41,9 @@ private fun Context.activePush() =
 
 private val publishing = ConcurrentHashMap<String, Call>()
 
+// Main-thread state survives client recreation, but never suppresses recovery after process death.
+private val registering = mutableMapOf<String, String>()
+
 internal data class PushUpdate(
     val route: String,
     val fid: String? = null,
@@ -176,6 +179,7 @@ class Push(private val app: QiYanApp, private val route: String) {
 
     fun start() {
         val options = config ?: return
+        if (registering[route]?.let { it == prefs.getString("attempt", null) } == true) return
         if (app.activePush().any { (other, value) -> other != route && !options.sameApp(value) }) {
             message =
                 "Push is active for a different Firebase project. Turn it off there first, or use background monitoring."
@@ -192,6 +196,7 @@ class Push(private val app: QiYanApp, private val route: String) {
             putString("attempt", attempt)
             putBoolean("optIn", true)
         }
+        registering[route] = attempt
         message = "Setting up Google notifications…"
         registrationWorker.execute {
             if (prefs.getString("attempt", null) != attempt) return@execute
@@ -203,6 +208,7 @@ class Push(private val app: QiYanApp, private val route: String) {
                 Tasks.await(FirebaseInstallations.getInstance().id, 30, TimeUnit.SECONDS)
             }
             android.os.Handler(app.mainLooper).post {
+                registering.remove(route, attempt)
                 if (prefs.getString("attempt", null) == attempt) {
                     result.fold({ registered(app, route, it, attempt) }) {
                         val active = app.client(route)?.push ?: this
@@ -216,6 +222,7 @@ class Push(private val app: QiYanApp, private val route: String) {
     }
 
     fun stop() {
+        registering.remove(route)
         val wasEnabled = enabled
         enabled = false
         message = ""

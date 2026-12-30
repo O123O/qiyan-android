@@ -403,6 +403,48 @@ class FlowTest {
     }
 
     @Test
+    fun recentChats() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val ctx = inst.targetContext
+        if (android.os.Build.VERSION.SDK_INT >= 37)
+            inst.uiAutomation.grantRuntimePermission(ctx.packageName, LOCAL)
+        pair("control")
+        val app = ctx.hosts
+        val client = app.current!!
+        ui.onNodeWithText("mobile").performClick()
+        ui.waitUntil(8000) { client.rows.size == 6 }
+        val initial = ui.runOnIdle { client.rows }
+        assertTrue(initial.all { it.revision.isNotBlank() })
+        ui.runOnIdle {
+            val worker = client.selected!!
+            client.select(null)
+            assertFalse(client.streaming)
+            client.select(worker)
+            assertTrue(client.showingCache)
+            assertEquals(initial, client.rows)
+        }
+        ui.waitUntil(8000) { client.online && !client.showingCache && !client.loading }
+        ui.runOnIdle {
+            assertSame(initial.first(), client.rows.first())
+            val worker = client.selected!!
+            client.select(null)
+            @Suppress("DEPRECATION")
+            app.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+            client.select(worker)
+            assertFalse(client.showingCache)
+            assertTrue(client.rows.isEmpty())
+        }
+        ui.waitUntil(8000) { client.rows.isNotEmpty() }
+        ui.runOnIdle {
+            val worker = client.selected!!
+            client.select(null)
+            client.disconnect()
+            assertTrue(app.recent.take(client.route, worker).isEmpty())
+        }
+        awaitText("Link to QiYan")
+    }
+
+    @Test
     fun backgroundLifetime() {
         val inst = InstrumentationRegistry.getInstrumentation()
         val ctx = inst.targetContext
@@ -455,6 +497,20 @@ class FlowTest {
         inst.runOnMainSync { app.watch(false) }
         inst.waitForIdleSync()
         assertFalse("Stop monitoring should release the last socket", client.online)
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            // Start behind the unlock screen without launching a biometric prompt.
+            scenario.moveToState(resumed)
+            ui.waitUntil(8000) { client.streaming }
+            ui.runOnIdle { app.lock(true) }
+            scenario.moveToState(stopped)
+            scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED)
+            inst.runOnMainSync {
+                assertFalse(app.needsConnection)
+                assertFalse(client.streaming)
+                app.lock(false)
+            }
+            scenario.moveToState(stopped)
+        }
         scenario.moveToState(resumed)
         ui.waitUntil(8000) { client.online }
         awaitText("Keep my draft")
@@ -716,10 +772,18 @@ class FlowTest {
         tap("Search")
         ui.onNodeWithText("mobile").performClick()
         awaitText("Trace")
+        val initial = ui.runOnIdle { active.rows.map { it.id } }
+        assertEquals(6, initial.size)
         ui.onNodeWithTag("timeline").performScrollToNode(hasText("Load older"))
         awaitText("Load older")
         ui.onNodeWithText("Load older").performClick()
-        ui.waitUntil(10000) { ui.onAllNodesWithText("Load older").fetchSemanticsNodes().isEmpty() }
+        ui.waitUntil(10000) { active.rows.size == 12 }
+        ui.runOnIdle {
+            assertEquals(12, active.rows.distinctBy { it.id }.size)
+            assertEquals(initial, active.rows.takeLast(6).map { it.id })
+            active.openFromNotification("worker:mobile", active.selected!!.mapping)
+            assertEquals(12, active.rows.size)
+        }
         val marker = "Test " + java.util.UUID.randomUUID().toString().take(8)
         ui.onNodeWithTag("composer").performTextInput(marker)
         ui.activityRule.scenario.recreate()

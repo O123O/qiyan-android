@@ -11,6 +11,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -245,7 +247,7 @@ private fun InlineImage(viewer: Viewer, target: FileTarget, session: Session) {
     val owner = LocalLifecycleOwner.current
     var image by remember { mutableStateOf(viewer.images.get(target)) }
     var failed by remember { mutableStateOf(false) }
-    val online = viewer.client.online
+    val online = viewer.client.online && !viewer.client.showingCache
     val refresh = viewer.lastRefresh
     if (refresh == target)
         SideEffect {
@@ -406,15 +408,18 @@ private fun TextFile(file: Destination.File, item: FileResult.Ready) {
             TextButton(onClick = { rendered = !rendered }) {
                 Text(if (rendered) "Show source" else "Render Markdown")
             }
-        key(rendered) {
+        if (rendered) {
+            val chunks = remember(text) { markdownChunks(text) }
+            LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 14.dp)) {
+                items(chunks) { Markdown(it) }
+            }
+        } else {
             Column(
                 Modifier.fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .padding(vertical = 14.dp)
             ) {
-                if (rendered) {
-                    for (chunk in remember(text) { markdownChunks(text) }) Markdown(chunk)
-                } else if (code) CodePreview(text)
+                if (code) CodePreview(text)
                 else
                     SelectionContainer {
                         Text(

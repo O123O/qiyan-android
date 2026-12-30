@@ -2,6 +2,7 @@ package dev.qiyan.app
 
 import java.util.UUID
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -28,7 +29,10 @@ class ConversationActionsTest {
         val incoming = sessions.mapIndexed { index, session ->
             session.copy(activityAt = 200L + index)
         }
-        assertEquals(expected.map { it.key }, incoming.projectWorkers().map { it.key })
+        assertEquals(
+            listOf(first, second, waiting, idle).map { it.key },
+            incoming.projectWorkers().map { it.key },
+        )
         assertEquals(204L, incoming.projectWorkers()[1].activityAt)
     }
 
@@ -38,9 +42,31 @@ class ConversationActionsTest {
         val b = worker.copy(key = "worker:b", status = "working")
         val c = worker.copy(key = "worker:c", status = "idle")
         assertEquals(listOf(b, a, c), listOf(a, b, c).projectWorkers())
-        val finished = b.copy(status = "idle")
+        val finished = b.copy(status = "idle", activityAt = worker.activityAt + 1)
         val started = c.copy(status = "working")
-        assertEquals(listOf(started, a, finished), listOf(a, finished, started).projectWorkers())
+        assertEquals(listOf(started, finished, a), listOf(a, finished, started).projectWorkers())
+    }
+
+    @Test
+    fun finalRepliesOutrankActivityAndTiesKeepNicknameOrder() {
+        val snapshot =
+            JSONArray(javaClass.getResource("/http.json")!!.readText())
+                .getJSONObject(0)
+                .getJSONArray("conversations")
+        snapshot.getJSONObject(1).put("lastReplyAt", 10001).put("lastActivityAt", 10000)
+        val a = snapshot.sessions().single { it.worker }.copy(key = "worker:a", status = "idle")
+        val b = a.copy(key = "worker:b")
+        val c = a.copy(key = "worker:c", activityAt = 30000, replyAt = 0)
+        assertEquals(listOf(a, b, c), listOf(a, b, c).projectWorkers())
+        val replied = b.withActivity(JSONObject().put("at", 10000).put("lastReplyAt", 10002))
+        val statusOnly = a.withActivity(JSONObject().put("at", 20000))
+        assertEquals(10001L, statusOnly.listTime)
+        assertEquals(20000L, statusOnly.copy(status = "working").listTime)
+        assertEquals(0L, c.listTime)
+        assertEquals(
+            listOf(replied, statusOnly, c),
+            listOf(statusOnly, replied, c).projectWorkers(),
+        )
     }
 
     @Test
