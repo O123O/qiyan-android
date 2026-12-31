@@ -73,7 +73,13 @@ internal fun Context.discardHtml(intent: Intent) {
     if (name.startsWith("report-") && '/' !in name) File(htmlCache(), name).delete()
 }
 
-internal fun Context.openHtml(intent: Intent) {
+internal fun htmlChooser(intent: Intent): Intent = Intent.createChooser(intent, "Open HTML with")
+
+internal fun Context.openHtml(intent: Intent, choose: Boolean = false) {
+    if (choose) {
+        startActivity(htmlChooser(intent))
+        return
+    }
     // Resolve a hostless URI to avoid domain-specific link handlers.
     val browser =
         Intent(Intent.ACTION_VIEW, "https:".toUri())
@@ -87,5 +93,5 @@ internal fun Context.openHtml(intent: Intent) {
             return
         }
     }
-    startActivity(Intent.createChooser(intent, "Open HTML with"))
+    startActivity(htmlChooser(intent))
 }

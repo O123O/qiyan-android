@@ -3,6 +3,8 @@ package dev.qiyan.app
 import android.widget.Toast
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
@@ -83,40 +85,47 @@ internal fun FileMenu(viewer: Viewer, target: FileTarget, session: Session) {
         viewer.menu = null
     }
     ModalBottomSheet(onDismissRequest = dismiss) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
-            Text(target.file.name, style = MaterialTheme.typography.titleLarge, maxLines = 2,
-                overflow = TextOverflow.Ellipsis)
-            Text(viewer.client.name + " · " + session.title, style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary)
-            SelectionContainer {
-                Text(target.file.path, Modifier.padding(vertical = 12.dp), maxLines = 4,
-                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
+                Text(target.file.name, style = MaterialTheme.typography.titleLarge, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis)
+                Text(viewer.client.name + " · " + session.title, style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary)
+                SelectionContainer {
+                    Text(target.file.path, Modifier.padding(vertical = 12.dp), maxLines = 4,
+                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                }
             }
-        }
-        HorizontalDivider()
-        if (transfer.busy) {
-            if (progress > 0f) LinearProgressIndicator({ progress }, Modifier.fillMaxWidth())
-            else LinearProgressIndicator(Modifier.fillMaxWidth())
-            TextButton(onClick = dismiss, modifier = Modifier.fillMaxWidth()) { Text("Cancel download") }
-        } else {
-            ListItem(
-                headlineContent = { Text("Open") },
-                leadingContent = { Glyph(Symbol.Eye) },
-                modifier = Modifier.clickable {
-                    viewer.menu = null
-                    viewer.current = target
-                },
-            )
-            ListItem(
-                headlineContent = { Text("Download") },
-                leadingContent = { Glyph(Symbol.Download) },
-                modifier = Modifier.clickable {
-                    transfer.download(activity, viewer, session, target, { progress = it }) {
+            HorizontalDivider()
+            if (transfer.busy) {
+                if (progress > 0f) LinearProgressIndicator({ progress }, Modifier.fillMaxWidth())
+                else LinearProgressIndicator(Modifier.fillMaxWidth())
+                TextButton(onClick = dismiss, modifier = Modifier.fillMaxWidth()) { Text("Cancel download") }
+            } else {
+                ListItem(
+                    headlineContent = { Text("Open") },
+                    leadingContent = { Glyph(Symbol.Eye) },
+                    modifier = Modifier.clickable {
                         viewer.menu = null
-                    }
-                },
-            )
+                        viewer.current = target
+                    },
+                )
+                ListItem(
+                    headlineContent = { Text("Copy path") },
+                    leadingContent = { Glyph(Symbol.Copy) },
+                    modifier = Modifier.clickable(onClick = copyAction(target.file.path, dismiss)),
+                )
+                ListItem(
+                    headlineContent = { Text("Download") },
+                    leadingContent = { Glyph(Symbol.Download) },
+                    modifier = Modifier.clickable {
+                        transfer.download(activity, viewer, session, target, { progress = it }) {
+                            viewer.menu = null
+                        }
+                    },
+                )
+            }
+            Spacer(Modifier.height(16.dp))
         }
-        Spacer(Modifier.height(16.dp))
     }
 }

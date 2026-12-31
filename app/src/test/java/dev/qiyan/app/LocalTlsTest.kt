@@ -124,6 +124,91 @@ class LocalTlsTest {
     }
 
     @Test
+    fun pinnedVpnPeerIsScopedToTheNetworkAndPrivateAddresses() {
+        val pin = cert(store())
+        val base = OkHttpClient.Builder().dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<InetAddress> = throw java.net.UnknownHostException()
+        }).build()
+        var network = "boot:vpn"
+        val url = "https://work.vpn.example"
+        val started = System.currentTimeMillis()
+        fun hint(ip: String) = "boot:vpn/$started/$started/" + Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(InetAddress.getByName(ip).address)
+        val session = base.sessionTransport(url, pin, hint("10.20.30.40")) { network }
+        fun lookup(client: OkHttpClient) = client.dns.lookup("work.vpn.example").single().hostAddress
+        assertEquals("10.20.30.40", lookup(session))
+        assertThrows(java.net.UnknownHostException::class.java) { session.dns.lookup("another.example") }
+        assertThrows(java.net.UnknownHostException::class.java) {
+            lookup(base.sessionTransport(url, pin, hint("203.0.113.1")) { network })
+        }
+        network = "boot:wifi"
+        assertThrows(java.net.UnknownHostException::class.java) { lookup(session) }
+        assertNull(session.localPeerHint)
+        assertThrows(java.net.UnknownHostException::class.java) {
+            lookup(base.sessionTransport(url, pin, hint("10.20.30.40")) { network })
+        }
+    }
+
+    @Test
+    fun localPeersNeedAKnownNetworkAndLinkLocalPeersStayInMemory() {
+        val host = "workstation.local"
+        val base = OkHttpClient()
+        assertSame(base.dns, base.sessionTransport("https://$host", cert(store())).dns)
+        var current = "wifi"
+        val resolver = object : okhttp3.Dns {
+            override fun lookup(hostname: String) = emptyList<InetAddress>()
+        }
+        for (ip in listOf("fe80::1", "fd00::1", "169.254.1.1")) {
+            current = "wifi"
+            val dns = SessionDns(host, resolver, current, null, { current })
+            val address = InetAddress.getByName(ip)
+            dns.verified(address)
+            assertSame(address, dns.lookup(host).single())
+            assertNull(dns.hint)
+            current = "different"
+            assertTrue(dns.lookup(host).isEmpty())
+        }
+    }
+
+    @Test
+    fun successfulConnectionsExtendReuseButFailuresAndHardExpiryForceNewLookups() {
+        var now = 1_000_000L
+        val old = InetAddress.getByName("10.0.0.2")
+        val moved = InetAddress.getByName("10.0.0.3")
+        val resolver = object : okhttp3.Dns {
+            override fun lookup(hostname: String) = listOf(moved)
+        }
+        val host = "work.vpn.example"
+        fun dns(saved: String? = null) =
+            SessionDns(host, resolver, "vpn", saved, { "vpn" }, { now })
+        val first = dns()
+        first.verified(old)
+        val minute = 60_000L
+        now += 9 * minute
+        first.verified(old)
+        now += 9 * minute
+        val restored = dns(requireNotNull(first.hint))
+        var invalidations = 0
+        restored.onInvalidated = { invalidations++ }
+        restored.failed(moved)
+        assertEquals(0, invalidations)
+        assertEquals(old, restored.lookup(host).single())
+        restored.failed(old)
+        restored.failed(old)
+        assertEquals(1, invalidations)
+        assertEquals(moved, restored.lookup(host).single())
+        assertNull(restored.hint)
+        repeat(5) {
+            first.verified(old)
+            now += 9 * minute
+        }
+        assertEquals(moved, first.lookup(host).single())
+        first.verified(old)
+        now += 11 * minute
+        assertEquals(moved, first.lookup(host).single())
+    }
+
+    @Test
     fun pinnedLocalPreviewUsesVerifiedPeerAcrossIdleAndSameWifiReopen() {
         val keys = store()
         val km = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())

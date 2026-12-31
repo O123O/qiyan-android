@@ -52,6 +52,10 @@ internal data class PushUpdate(
     val previews: Boolean = false,
     val muted: Set<String> = emptySet(),
 ) {
+    // A quick return can open a new socket under the same grant. Reuse only
+    // acknowledged registrations. Removals always reach the server.
+    fun confirmedBy(previous: PushUpdate?) = fid != null && this == previous
+
     fun body(): JSONObject =
         JSONObject()
             .put("fid", fid ?: JSONObject.NULL)

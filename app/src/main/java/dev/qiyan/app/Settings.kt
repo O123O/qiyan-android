@@ -136,7 +136,7 @@ fun SettingsSheet(client: Client, close: () -> Unit) {
                     Text(client.name, maxLines = 1, fontSize = 21.sp, fontWeight = FontWeight.Bold)
                     Text(client.server, color = colors.onSurfaceVariant, fontSize = 13.sp)
                 }
-                if (!client.online)
+                if (!client.online && !client.resuming)
                     TextButton(
                         onClick = {
                             client.connect()

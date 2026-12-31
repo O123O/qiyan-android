@@ -43,6 +43,24 @@ class PushConfigTest {
     }
 
     @Test
+    fun sameSignInSkipsOnlyConfirmedUnchangedPushRegistrations() {
+        val config = requireNotNull(PushConfig.parse(client()))
+        val current = PushUpdate("route", "fid", "attempt", config, true, setOf("worker:mobile"))
+        assertTrue(current.confirmedBy(current.copy()))
+        assertFalse(current.confirmedBy(null))
+        for (changed in listOf(
+            current.copy(route = "other"),
+            current.copy(fid = "new"),
+            current.copy(attempt = "new"),
+            current.copy(config = PushConfig.parse(client().put("projectId", "other-demo"))),
+            current.copy(previews = false),
+            current.copy(muted = emptySet()),
+        )) assertFalse(changed.confirmedBy(current))
+        val removal = PushUpdate("route")
+        assertFalse(removal.confirmedBy(removal))
+    }
+
+    @Test
     fun offlineRotationPublishesOnceWithTheOriginalSettings() {
         val config = requireNotNull(PushConfig.parse(client()))
         val update = PushUpdate("route", "fid", "attempt", config, true, setOf("worker:mobile"))

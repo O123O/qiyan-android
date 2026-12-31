@@ -16,9 +16,13 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
+private const val RETURN_WINDOW_MS = 15_000L
+private const val RESUME_NOTICE_MS = 1_000L
+
 enum class Link {
     Setup,
     Connecting,
+    Resuming,
     Online,
     Retrying,
 }
@@ -36,7 +40,9 @@ class Client(private val app: QiYanApp, val route: String) {
         private set
 
     private var pushUpdating = false
-    private var pushAgain = false
+    private enum class PendingPush { None, Welcome, Settings }
+    private var pendingPush = PendingPush.None
+    private var confirmedPush: PushUpdate? = null
     private val vault = Credentials(app, route)
     private val baseHttp =
         OkHttpClient.Builder()
@@ -52,6 +58,9 @@ class Client(private val app: QiYanApp, val route: String) {
     @Volatile private var http = baseHttp
     private var socket: WebSocket? = null
     private var reconnect: Job? = null
+    private var idleClose: Job? = null
+    private var idleUntil = 0L
+    private var socketNetwork: Long? = null
     private var rendering: Job? = null
     private var handshake: Job? = null
     private var backoff = 1L
@@ -65,6 +74,9 @@ class Client(private val app: QiYanApp, val route: String) {
 
     private var generation = 0
     private var subscription = ""
+    private var acknowledged by mutableStateOf(false)
+    internal val activeSubscription
+        get() = subscription.takeIf { acknowledged && streaming && it.isNotEmpty() }
     private var timeline = Timeline()
     private var requested = ""
     private val drafts = mutableStateMapOf<String, EditorDraft>()
@@ -128,6 +140,11 @@ class Client(private val app: QiYanApp, val route: String) {
     val online
         get() = link == Link.Online
 
+    // A planned pause isn't a failure. Keep actions gated on online until the
+    // server has accepted the socket and confirmed current conversations.
+    val resuming
+        get() = link == Link.Resuming
+
     init {
         if (vault.legacy) {
             vault.clear()
@@ -137,13 +154,17 @@ class Client(private val app: QiYanApp, val route: String) {
 
     // A network handle survives activity/process restarts, but can be reused after boot.
     // Missing network information simply disables reuse on the next sign-in.
-    private fun wifiNetwork(): String? = runCatching {
+    private fun networkHandle() = runCatching {
+        app.getSystemService(ConnectivityManager::class.java).activeNetwork?.networkHandle
+    }.getOrNull()
+
+    private fun localNetwork(): String? = runCatching {
         val cm = app.getSystemService(ConnectivityManager::class.java)
         val net = cm.activeNetwork ?: return null
         val caps = cm.getNetworkCapabilities(net) ?: return null
         if (
-            !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
         )
             return null
         val boot = Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT)
@@ -171,7 +192,7 @@ class Client(private val app: QiYanApp, val route: String) {
                         baseHttp.sessionTransport(
                             invite.origin,
                             invite.certificate,
-                            network = ::wifiNetwork,
+                            network = ::localNetwork,
                         )
                     }
                 val (identity, code) =
@@ -203,6 +224,11 @@ class Client(private val app: QiYanApp, val route: String) {
     }
 
     private fun authenticated(identity: Identity, grant: Grant) {
+        (http.dns as? SessionDns)?.let { dns ->
+            dns.onInvalidated = {
+                clientScope.launch { if (http.dns === dns) vault.forgetPeer() }
+            }
+        }
         vault.save(identity, grant, http.localPeerHint)
         lookupFailed = false
         connectionError = null
@@ -211,6 +237,7 @@ class Client(private val app: QiYanApp, val route: String) {
         readOnly = grant.readOnly
         pushAvailable = grant.pushAvailable
         push.configure(identity, grant.pushConfig.takeIf { pushAvailable })
+        confirmedPush = null
         token = grant.token
         if (app.needsConnection) openSocket()
         else {
@@ -220,6 +247,10 @@ class Client(private val app: QiYanApp, val route: String) {
     }
 
     private fun close() {
+        acknowledged = false
+        idleClose?.cancel()
+        idleClose = null
+        idleUntil = 0L
         authentication?.cancel()
         reconnect?.cancel()
         handshake?.cancel()
@@ -234,9 +265,10 @@ class Client(private val app: QiYanApp, val route: String) {
         generation++
         http.dispatcher.cancelAll()
         push.disconnect()
+        confirmedPush = null
         pushAvailable = false
         pushUpdating = false
-        pushAgain = false
+        pendingPush = PendingPush.None
         vault.clear()
         lookupFailed = false
         connectionError = null
@@ -262,15 +294,48 @@ class Client(private val app: QiYanApp, val route: String) {
     private fun request(path: String) =
         Request.Builder().url(server + path).header("Authorization", "Bearer $token")
 
-    internal fun updateTransport() {
+    internal fun updateTransport(quickReturn: Boolean = false) {
+        // Android can freeze a cached process before the delayed close runs.
+        val now = android.os.SystemClock.elapsedRealtime()
+        val returning = now < idleUntil && app.hasScreen &&
+            socketNetwork != null && socketNetwork == networkHandle()
+        val expired = idleClose != null && !returning
+        idleClose?.cancel()
+        idleClose = null
+        idleUntil = 0L
         if (!app.needsConnection) {
+            val brief = quickReturn && (online || resuming) && !suspended && socketNetwork != null
+            // The server suppresses push for connected phones. Android can freeze
+            // us before the delayed close, so disconnect push clients immediately.
+            // Closing also preserves the server's resume cursor for longer chats.
+            val parked = app.current !== this || (!loading && rows.size <= HISTORY_PAGE)
+            if (brief && online && !app.locked && !push.enabled && !push.needsRemoval() && parked) {
+                if (streaming) {
+                    subscribe()
+                    showingCache = rows.isNotEmpty() && rows.all { it.state == "complete" }
+                }
+                idleUntil = now + RETURN_WINDOW_MS
+                idleClose = clientScope.launch {
+                    delay(RETURN_WINDOW_MS)
+                    idleClose = null
+                    updateTransport()
+                }
+                return
+            }
             if (!suspended) {
                 suspended = true
                 close()
-                link = Link.Retrying
+                if (brief) idleUntil = now + RETURN_WINDOW_MS
+                link = if (brief) Link.Resuming else Link.Retrying
                 StatusWidget.render(app)
             }
-        } else if (suspended) {
+        } else if (suspended && returning) {
+            // Reuse the in-memory grant only for this short same-network return.
+            // The server checks it on upgrade. A failed upgrade goes through login.
+            suspended = false
+            backoff = 1
+            openSocket()
+        } else if (suspended || expired) {
             backoff = 1
             connect()
         } else if (online && ((app.canStream(this) && selected != null) != streaming)) {
@@ -295,8 +360,8 @@ class Client(private val app: QiYanApp, val route: String) {
                             baseHttp.sessionTransport(
                                 identity.origin,
                                 identity.certificate,
-                                vault.peerHint,
-                                ::wifiNetwork,
+                                if (http === baseHttp) vault.peerHint else http.localPeerHint,
+                                ::localNetwork,
                             )
                         }
                 val grant =
@@ -308,8 +373,9 @@ class Client(private val app: QiYanApp, val route: String) {
             } catch (_: AccessDenied) {
                 reject("Device access has ended. Pair again in Linked devices.")
             } catch (e: Exception) {
-                // An address can change while Wi-Fi stays connected. The existing
+                // An address can change while a network stays connected. The existing
                 // reconnect cycle must resolve it afresh after an unsuccessful login.
+                (http.dns as? SessionDns)?.failed()
                 vault.forgetPeer()
                 lookupFailed = e is java.net.UnknownHostException
                 connectionError = if (identity.certificate != null) privateTlsError(e) else null
@@ -376,6 +442,8 @@ class Client(private val app: QiYanApp, val route: String) {
     }
 
     private fun openSocket() {
+        val reusingGrant = resuming
+        socketNetwork = networkHandle()
         val delivery = JSONObject().put("mode", alerts.delivery.wire).put("urgent", alerts.urgent)
         val cursor = alerts.cursor
         val previews = alerts.previews
@@ -410,7 +478,7 @@ class Client(private val app: QiYanApp, val route: String) {
 
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                         webSocket.close(code, null)
-                        failed(webSocket, code == 4003)
+                        failed(webSocket, code == 4003, expiredGrant = code == 4001, reusingGrant = reusingGrant)
                     }
 
                     override fun onFailure(
@@ -418,12 +486,17 @@ class Client(private val app: QiYanApp, val route: String) {
                         t: Throwable,
                         response: Response?,
                     ) {
-                        failed(webSocket, false, t is java.net.UnknownHostException)
+                        failed(webSocket, false, t is java.net.UnknownHostException,
+                            expiredGrant = response?.code == 401, reusingGrant = reusingGrant)
                     }
                 },
             )
         handshake = clientScope.launch {
-            delay(15000)
+            if (resuming) {
+                delay(RESUME_NOTICE_MS)
+                if (resuming) link = Link.Retrying
+                delay(15_000L - RESUME_NOTICE_MS)
+            } else delay(15_000L)
             socket?.let { failed(it, false) }
         }
     }
@@ -435,7 +508,13 @@ class Client(private val app: QiYanApp, val route: String) {
         if (selected && linked) app.current?.error = "$name · $message" else error = message
     }
 
-    private fun failed(ws: WebSocket, unauthorized: Boolean, dnsError: Boolean = false) {
+    private fun failed(
+        ws: WebSocket,
+        unauthorized: Boolean,
+        dnsError: Boolean = false,
+        expiredGrant: Boolean = false,
+        reusingGrant: Boolean = false,
+    ) {
         clientScope.launch {
             if (ws !== socket) return@launch
             lookupFailed = dnsError
@@ -443,8 +522,18 @@ class Client(private val app: QiYanApp, val route: String) {
                 reject("This phone was unlinked. Pair again in Linked devices.")
                 return@launch
             }
-            close()
-            retry()
+            // An unexpected loss may mean the server moved. Deliberate closes already
+            // cleared socket and returned above, so they retain the verified address.
+            if (!expiredGrant) {
+                (http.dns as? SessionDns)?.failed()
+                vault.forgetPeer()
+            }
+            if (!app.needsConnection) updateTransport()
+            else if (expiredGrant && reusingGrant && !online) connect()
+            else {
+                close()
+                retry()
+            }
         }
     }
 
@@ -503,6 +592,7 @@ class Client(private val app: QiYanApp, val route: String) {
     }
 
     private fun subscribe() {
+        acknowledged = false
         val session = selected?.takeIf { app.canStream(this) }
         if (session == null) {
             if (requested.isNotEmpty()) socket?.send("""{"type":"unsubscribe"}""")
@@ -541,7 +631,6 @@ class Client(private val app: QiYanApp, val route: String) {
                 previewStream = previewBytes && e.optBoolean("previewStream")
                 supportsPresence = e.optBoolean("presence")
                 alerts.connected()
-                if (pushAvailable && (push.enabled || push.needsRemoval())) syncPush()
                 alerts.cursor = e.optString("alertCursor")
                 requested = ""
             }
@@ -554,6 +643,10 @@ class Client(private val app: QiYanApp, val route: String) {
                 val justConnected = !online
                 if (justConnected) connectedAt = android.os.SystemClock.elapsedRealtime()
                 link = Link.Online
+                // Registration callbacks switch from offline work to this client
+                // once online. Reconcile after that handoff so a rotation can't slip past it.
+                if (justConnected && pushAvailable && (push.enabled || push.needsRemoval()))
+                    syncPush(onWelcome = true)
                 val next = e.getJSONArray("conversations").sessions()
                 val mappings = next.associate { it.key to it.mapping }
                 app.recent.retain(route, mappings)
@@ -600,6 +693,7 @@ class Client(private val app: QiYanApp, val route: String) {
                     history = false
                 }
                 subscription = id
+                acknowledged = true
             }
             "ended" ->
                 if (e.optString("subscriptionId") == subscription) {
@@ -670,14 +764,17 @@ class Client(private val app: QiYanApp, val route: String) {
         connect()
     }
 
-    fun syncPush() {
+    fun syncPush(onWelcome: Boolean = false) {
         if (!pushAvailable || token.isEmpty()) return
         if (pushUpdating) {
-            pushAgain = true
+            if (!onWelcome) pendingPush = PendingPush.Settings
+            else if (pendingPush == PendingPush.None) pendingPush = PendingPush.Welcome
             return
         }
         val identity = vault.identity() ?: return
         val update = app.pushUpdate(route, identity) ?: return
+        if (onWelcome && update.confirmedBy(confirmedPush)) return
+        confirmedPush = null
         val access = token
         val current = generation
         pushUpdating = true
@@ -688,10 +785,14 @@ class Client(private val app: QiYanApp, val route: String) {
                 }
             if (generation == current) {
                 pushUpdating = false
-                if (app.pushUpdate(route, identity) == update) push.report(ok)
-                if (pushAgain) {
-                    pushAgain = false
-                    syncPush()
+                if (app.pushUpdate(route, identity) == update) {
+                    if (ok && access == token && update.fid != null) confirmedPush = update
+                    push.report(ok)
+                }
+                if (pendingPush != PendingPush.None) {
+                    val pending = pendingPush
+                    pendingPush = PendingPush.None
+                    syncPush(onWelcome = pending == PendingPush.Welcome)
                 }
             }
         }
@@ -887,6 +988,7 @@ class Client(private val app: QiYanApp, val route: String) {
             return when {
                 readOnly -> "This device has read-only access."
                 sending -> "A message is already being sent."
+                resuming -> "Restoring the connection. Tap Send again when ready."
                 !online -> offlineSendReason(lookupFailed, connectionError)
                 uploading -> "Wait for the file upload to finish."
                 draft.pending > 0 -> "Wait for the images to finish loading."
@@ -952,7 +1054,7 @@ class Client(private val app: QiYanApp, val route: String) {
     fun older() {
         val session = selected ?: return
         val cursor = timeline.cursor ?: return
-        if (loading || !online || subscription.isEmpty()) return
+        if (loading || activeSubscription == null) return
         val active = timeline
         val request = ++pageRequest
         loading = true
@@ -970,7 +1072,7 @@ class Client(private val app: QiYanApp, val route: String) {
     }
 
     fun showTrace(session: Session, turn: String) {
-        if (!online || subscription.isEmpty() || !session.matches(selected)) return
+        if (activeSubscription == null || showingCache || !session.matches(selected)) return
         val active = timeline
         val request = ++traceRequest
         trace = "Loading…"

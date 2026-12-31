@@ -184,6 +184,7 @@ fun ServerPicker(client: Client, modifier: Modifier = Modifier) {
                                         Text(
                                             when {
                                                 entry.online -> "Online"
+                                                entry.resuming -> "Syncing…"
                                                 entry.lookupFailed -> "Cannot resolve server name"
                                                 else -> "Reconnecting…"
                                             },

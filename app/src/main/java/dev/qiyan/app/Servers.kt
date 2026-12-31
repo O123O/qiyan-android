@@ -75,18 +75,22 @@ class QiYanApp : Application() {
     }
 
     private var screens = 0
+    // A gated activity counts only after the unlock prompt succeeds.
+    internal val hasScreen
+        get() = screens > 0
     internal val needsConnection
-        get() = screens > 0 || (watching && monitor != null)
+        get() = hasScreen || (watching && monitor != null)
 
-    internal fun canStream(client: Client) = screens > 0 && current === client
+    internal fun canStream(client: Client) = hasScreen && current === client
 
-    internal fun started(delta: Int) {
+    internal fun started(delta: Int, quickReturn: Boolean = false) {
         screens += delta
-        reconcile()
+        reconcile(quickReturn)
+        StatusWidget.render(this)
     }
 
-    internal fun reconcile() {
-        clients.forEach { if (it.route in routes) it.updateTransport() }
+    internal fun reconcile(quickReturn: Boolean = false) {
+        clients.forEach { if (it.route in routes) it.updateTransport(quickReturn) }
     }
 
     var monitor: Monitor? = null
@@ -160,7 +164,9 @@ class QiYanApp : Application() {
                 previous.park()
                 previous.presence()
             }
-            reconcile()
+            // A notification can change selection before the unlock callback
+            // starts the screen. Leave each client's return window for started().
+            if (needsConnection) reconcile()
             if (foreground) client.becameVisible() else client.presence()
         }
         if (client.route in routes) index.edit { putString("active", client.route) }
@@ -398,10 +404,10 @@ class Screen(app: Application) : AndroidViewModel(app) {
         owner.started(1)
     }
 
-    fun stop() {
+    fun stop(quickReturn: Boolean = false) {
         if (!started) return
         started = false
-        owner.started(-1)
+        owner.started(-1, quickReturn)
     }
 
     override fun onCleared() {

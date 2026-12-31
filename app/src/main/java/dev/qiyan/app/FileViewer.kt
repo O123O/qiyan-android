@@ -85,6 +85,7 @@ internal class Viewer(val client: Client, val chat: Session) {
 
     var current by mutableStateOf<FileTarget?>(null)
     var web by mutableStateOf<Destination.Web?>(null)
+    var copyPath by mutableStateOf<String?>(null)
     var entering by mutableStateOf(false)
     private val slots = Semaphore(2)
     val images =
@@ -96,7 +97,8 @@ internal class Viewer(val client: Client, val chat: Session) {
         when (destination) {
             is Destination.Web -> web = destination
             is Destination.File ->
-                if (!client.readOnly) {
+                if (client.readOnly) copyPath = destination.path
+                else {
                     val target = FileTarget(session.key, session.mapping, destination)
                     // Relayed messages carry only a nickname. It may now point
                     // at a different project than the one that wrote the reply.
@@ -111,6 +113,16 @@ internal class Viewer(val client: Client, val chat: Session) {
 @Composable
 internal fun FileActions(viewer: Viewer, session: Session) {
     val context = LocalContext.current
+    viewer.copyPath?.let { path ->
+        val close = { viewer.copyPath = null }
+        AlertDialog(
+            onDismissRequest = close,
+            title = { Text("File path") },
+            text = { Text(path, Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton(onClick = copyAction(path, close)) { Text("Copy path") } },
+            dismissButton = { TextButton(onClick = close) { Text("Cancel") } },
+        )
+    }
     viewer.web?.let { link ->
         AlertDialog(
             onDismissRequest = { viewer.web = null },
@@ -124,7 +136,12 @@ internal fun FileActions(viewer: Viewer, session: Session) {
                     }
                 }
             },
-            dismissButton = { TextButton(onClick = { viewer.web = null }) { Text("Cancel") } },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = copyAction(link.url) { viewer.web = null }) { Text("Copy address") }
+                    TextButton(onClick = { viewer.web = null }) { Text("Cancel") }
+                }
+            },
             confirmButton = {
                 Button(
                     onClick = {
@@ -174,7 +191,10 @@ internal fun FileActions(viewer: Viewer, session: Session) {
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { viewer.relayed = null }) { Text("Cancel") }
+                    Row {
+                        TextButton(onClick = copyAction(target.file.path) { viewer.relayed = null }) { Text("Copy path") }
+                        TextButton(onClick = { viewer.relayed = null }) { Text("Cancel") }
+                    }
                 },
             )
     }
@@ -270,7 +290,7 @@ internal fun MessageContent(
         if (index > 0) Spacer(Modifier.height(8.dp))
         val open = MessageLinks(
             open = { viewer.open(session, it) },
-            menu = if (viewer.client.readOnly) null else { file -> viewer.open(session, file, more = true) },
+            menu = { viewer.open(session, it, more = true) },
         )
         if (plain) Paragraph(part.text, open, plain = true) else Markdown(part.text, open)
         for (file in part.images) {
@@ -361,7 +381,7 @@ private fun HtmlDialog(viewer: Viewer, target: FileTarget, session: Session, sou
         viewer.current = null
     }
 
-    fun open() {
+    fun open(choose: Boolean) {
         transfer.launch {
             progress = 0f
             error = null
@@ -385,7 +405,7 @@ private fun HtmlDialog(viewer: Viewer, target: FileTarget, session: Session, sou
                                     client.hosts.current !== client ||
                                     !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
                             ) return@launch
-                            context.openHtml(requireNotNull(prepared))
+                            context.openHtml(requireNotNull(prepared), choose)
                             prepared = null
                         } finally {
                             result.discard()
@@ -406,13 +426,21 @@ private fun HtmlDialog(viewer: Viewer, target: FileTarget, session: Session, sou
         onDismissRequest = close,
         title = { Text("Open HTML in browser?") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(target.file.name, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-                Text(viewer.client.name + " · " + session.title)
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     "Only open files you trust. The browser or HTML viewer can run scripts and " +
                         "load external content. Linked project files are not included."
                 )
+                Text(target.file.name, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+                Text(viewer.client.name + " · " + session.title)
+                FlowRow {
+                    TextButton(onClick = copyAction(target.file.path, close), enabled = !opening) {
+                        Glyph(Symbol.Copy)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Copy path")
+                    }
+                    TextButton(enabled = !opening, onClick = { open(true) }) { Text("Open with…") }
+                }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 if (opening) {
                     if (progress > 0f) LinearProgressIndicator({ progress }, Modifier.fillMaxWidth())
@@ -427,7 +455,7 @@ private fun HtmlDialog(viewer: Viewer, target: FileTarget, session: Session, sou
             }
         },
         confirmButton = {
-            Button(enabled = !opening, onClick = ::open) { Text("Open browser") }
+            Button(enabled = !opening, onClick = { open(false) }) { Text("Open browser") }
         },
     )
 }
@@ -533,7 +561,7 @@ private fun FileDialog(viewer: Viewer, target: FileTarget, session: Session) {
                         is FileResult.Ready ->
                             when {
                                 item.bitmap != null -> ZoomImage(item.bitmap, target.file.name)
-                                item.kind == "text" -> TextFile(target.file, item)
+                                item.kind == "text" -> TextFile(target.file, item, viewer)
                                 item.kind == "pdf" && Build.VERSION.SDK_INT >= 28 ->
                                     PdfDocument(item)
                                 else ->
@@ -550,7 +578,7 @@ private fun FileDialog(viewer: Viewer, target: FileTarget, session: Session) {
 }
 
 @Composable
-private fun TextFile(file: Destination.File, item: FileResult.Ready) {
+private fun TextFile(file: Destination.File, item: FileResult.Ready, viewer: Viewer) {
     val text = remember(item) { item.bytes.toString(Charsets.UTF_8) }
     val extension = file.name.substringAfterLast('.', "").lowercase()
     val markdown = extension in setOf("md", "markdown", "mdx")
@@ -578,7 +606,17 @@ private fun TextFile(file: Destination.File, item: FileResult.Ready) {
                 contentPadding = PaddingValues(vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                items(content, contentType = { it.javaClass }) { MarkdownBlock(it) }
+                items(content, contentType = { it.javaClass }) {
+                    // A document can use relative paths. Offer the path without resolving
+                    // it against a different project root or replacing the current preview.
+                    val link: (Destination) -> Unit = { dest ->
+                        when (dest) {
+                            is Destination.Web -> viewer.web = dest
+                            is Destination.File -> viewer.copyPath = dest.path
+                        }
+                    }
+                    MarkdownBlock(it, MessageLinks(link, link))
+                }
             }
         } else {
             Column(

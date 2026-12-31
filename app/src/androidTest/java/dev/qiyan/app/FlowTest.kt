@@ -171,7 +171,8 @@ class FlowTest {
                 val layout = view.layout
                 val mid = (start + end) / 2
                 val line = layout.getLineForOffset(mid)
-                val x = xy[0] + view.totalPaddingLeft + layout.getPrimaryHorizontal(mid)
+                val inset = if (end - start == 1) view.paint.measureText(label) / 4f else 0f
+                val x = xy[0] + view.totalPaddingLeft + layout.getPrimaryHorizontal(mid) + inset
                 val y =
                     xy[1] +
                         view.totalPaddingTop +
@@ -294,6 +295,41 @@ class FlowTest {
         }
     }
 
+    private fun showsText(node: android.view.accessibility.AccessibilityNodeInfo, marker: String): Boolean {
+        // Chromium exposes virtual descendants which a text search can miss.
+        if (node.text?.toString() == marker) return true
+        return (0 until node.childCount).any { node.getChild(it)?.let { child -> showsText(child, marker) } == true }
+    }
+
+    @Test
+    fun largeHtmlInChrome() {
+        org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("chrome") == "1")
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val context = inst.targetContext
+        val automation = inst.uiAutomation
+        val dir = context.downloadCache().apply { mkdirs() }
+        val file = java.io.File.createTempFile("browser-test-", ".tmp", dir)
+        val marker = "Report loaded " + System.nanoTime()
+        file.bufferedWriter().use { out ->
+            out.write("<!doctype html><meta charset=utf-8><title>Test report</title><!--")
+            val block = "x".repeat(64 * 1024)
+            repeat(240) { out.write(block) }
+            out.write("--><h1>$marker</h1>")
+        }
+        val intent = context.htmlIntent(byteArrayOf(), file)
+        try {
+            val activity = ui.activity
+            ui.runOnIdle { activity.openHtml(intent) }
+            ui.waitUntil(20000) {
+                val root = automation.rootInActiveWindow
+                root?.packageName == "com.android.chrome" && showsText(root, marker)
+            }
+        } finally {
+            automation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+            context.discardHtml(intent)
+        }
+    }
+
     @Test
     fun filePreviews() {
         val inst = InstrumentationRegistry.getInstrumentation()
@@ -401,6 +437,8 @@ class FlowTest {
         val html = "<h1>QiYan browser fixture</h1>"
         previewUpload("example.HTML", html)
         awaitText("Open HTML in browser?")
+        ui.onNodeWithText("Copy path").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("Open with…").performScrollTo().assertIsDisplayed()
         ui.onNodeWithText("View source").performClick()
         ui.waitUntil(10000) { ui.onAllNodesWithTag("file-code").fetchSemanticsNodes().isNotEmpty() }
         tap("Close preview")
@@ -411,6 +449,11 @@ class FlowTest {
         assertEquals("content", handoff.data?.scheme)
         assertEquals(context.packageName + ".html", handoff.data?.authority)
         assertNull(handoff.extras)
+        val chooser = htmlChooser(handoff)
+        assertEquals(android.content.Intent.ACTION_CHOOSER, chooser.action)
+        assertEquals(handoff.data, chooser.clipData?.getItemAt(0)?.uri)
+        assertTrue(chooser.flags and android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+        assertEquals(0, chooser.flags and android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         assertFalse(handoff.dataString!!.contains("example.HTML"))
         assertEquals(html, context.contentResolver.openInputStream(handoff.data!!)!!.bufferedReader().use { it.readText() })
         val cached = java.io.File(context.cacheDir, "html-shares/" + handoff.data!!.lastPathSegment)
@@ -421,11 +464,13 @@ class FlowTest {
         repeat(5) { context.htmlIntent(html.toByteArray()) }
         assertFalse(cached.exists())
         assertTrue(cached.parentFile!!.listFiles()!!.size <= 4)
-        // Only launch an external app on a disposable AOSP emulator configured for this test.
-        if (InstrumentationRegistry.getArguments().getString("htmlViewer") == "1") {
+        // Launch external apps only on a disposable emulator configured for this test.
+        val chrome = InstrumentationRegistry.getArguments().getString("chrome") == "1"
+        if (chrome || InstrumentationRegistry.getArguments().getString("htmlViewer") == "1") {
             open("big-report.htm")
             awaitText("Open HTML in browser?")
-            ui.onNodeWithText("Open browser").performClick()
+            if (chrome) ui.onNodeWithText("Open browser").performClick()
+            else ui.onNodeWithText("Open with…").performScrollTo().performClick()
             val automation = inst.uiAutomation
             // Android's viewer does not consistently expose WebView body text
             // through accessibility. Verify the complete file it opened instead.
@@ -438,7 +483,9 @@ class FlowTest {
             }
             ui.waitUntil(15000) {
                 val window = automation.rootInActiveWindow
-                if (window?.packageName?.toString() == "com.android.htmlviewer")
+                if (chrome)
+                    window?.packageName == "com.android.chrome" && showsText(window, "QiYan browser fixture")
+                else if (window?.packageName?.toString() == "com.android.htmlviewer")
                     opened(window)
                 else {
                     var choice = window?.findAccessibilityNodeInfosByText("HTML Viewer")?.firstOrNull()
@@ -551,6 +598,29 @@ class FlowTest {
         open("missing.txt")
         awaitText("Retry")
         tap("Close preview")
+
+        // Check clipboard targets after previewing uploads. SystemUI's clipboard
+        // overlay can cover the next uploaded file's path near the bottom edge.
+        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+        fun copy(label: String, expected: String) {
+            awaitText(label)
+            ui.onNodeWithText(label).performClick()
+            ui.waitUntil(4000) { clipboard.primaryClip?.getItemAt(0)?.text?.toString() == expected }
+            ui.waitForIdle()
+        }
+        ui.onNodeWithTag("composer").performTextInput(
+            "Links\n[Guide](docs/file%20name.md)[B](https://example.org/site?q=1#section)\nhttps://example.org/path"
+        )
+        tap("Send")
+        tapLink("B", hold = true)
+        copy("Copy address", "https://example.org/site?q=1#section")
+        // Let Android's floating clipboard preview leave the touch region.
+        if (android.os.Build.VERSION.SDK_INT >= 33) android.os.SystemClock.sleep(6500)
+        tapLink("Guide", hold = true)
+        copy("Copy path", "docs/file name.md")
+        if (android.os.Build.VERSION.SDK_INT >= 33) android.os.SystemClock.sleep(6500)
+        tapLink("https://example.org/path")
+        copy("Copy address", "https://example.org/path")
         ui.runOnIdle { context.hosts.current!!.disconnect() }
         awaitText("Link to QiYan")
     }
@@ -676,6 +746,7 @@ class FlowTest {
         ui.onNodeWithText("mobile").performClick()
         awaitText("Trace")
         ui.onNodeWithTag("composer").performTextInput("Keep my draft")
+        ui.waitUntil(8000) { client.rows.size == HISTORY_PAGE && !client.loading }
         assertTrue(client.streaming)
         val screen = ui.activity.screen
         ui.runOnIdle {
@@ -686,9 +757,27 @@ class FlowTest {
         val stopped = androidx.lifecycle.Lifecycle.State.CREATED
         val resumed = androidx.lifecycle.Lifecycle.State.RESUMED
         scenario.moveToState(stopped)
-        assertFalse("Stopped activity must release its socket", client.online)
+        assertTrue("Keep the connected socket for a quick return", client.online)
+        assertFalse("A hidden activity must stop streaming immediately", client.streaming)
         scenario.moveToState(resumed)
-        ui.waitUntil(8000) { client.online }
+        assertTrue(client.online)
+        ui.waitUntil(8000) { client.activeSubscription != null && !client.loading && client.history }
+        scenario.moveToState(stopped)
+        ui.waitUntil(20000) { !client.online }
+        scenario.moveToState(resumed)
+        ui.waitUntil(8000) { client.activeSubscription != null && !client.loading && client.history }
+        ui.runOnIdle { client.older() }
+        ui.waitUntil(8000) { client.rows.size > HISTORY_PAGE && !client.loading }
+        val first = ui.runOnIdle { client.rows.first() }
+        val subscription = ui.runOnIdle { requireNotNull(client.activeSubscription) }
+        scenario.moveToState(stopped)
+        assertFalse("Disconnect to preserve the server's history cursor", client.online)
+        val paused = client.link
+        scenario.moveToState(resumed)
+        assertEquals(Link.Resuming, paused)
+        ui.waitUntil(8000) { client.activeSubscription != null && !client.loading }
+        assertEquals(subscription, ui.runOnIdle { client.activeSubscription })
+        assertEquals(first, ui.runOnIdle { client.rows.first() })
         awaitText("Keep my draft")
         awaitText("Trace")
         ui.runOnIdle {
@@ -741,6 +830,14 @@ class FlowTest {
             inst.runOnMainSync {
                 assertFalse(app.needsConnection)
                 assertFalse(client.streaming)
+                assertFalse(client.online)
+                assertEquals(Link.Resuming, client.link)
+                // Model successful authentication. No server messages can
+                // arrive on the main thread until this callback returns.
+                screen.start()
+                assertFalse(client.online)
+                assertEquals(Link.Resuming, client.link)
+                assertTrue(client.sendBlockReason!!.contains("Restoring"))
                 app.lock(false)
             }
             scenario.moveToState(stopped)
@@ -787,6 +884,23 @@ class FlowTest {
         assertNull(resolvePushRoute(ctx, emptyMap()))
         assertNull(resolvePushRoute(ctx, mapOf("route" to "unknown")))
         assertEquals(home.route, resolvePushRoute(ctx, mapOf("route" to home.route)))
+        // Unlocking a notification can change servers before the activity
+        // starts. Both sign-ins should survive that change of selection.
+        val screen = ui.activity.screen
+        ui.runOnIdle {
+            app.lock(true)
+            app.foreground(false)
+            screen.stop(quickReturn = true)
+            screen.open(android.content.Intent().putExtra("server", home.route), gated = true)
+            assertSame(office, app.current)
+            screen.start()
+            assertSame(home, app.current)
+            assertTrue(home.resuming && office.resuming)
+            app.lock(false)
+            app.foreground(true)
+        }
+        ui.waitUntil(8000) { home.online && office.online }
+        ui.runOnIdle { app.activate(office) }
         tap("Switch server")
         tap("Edit Office")
         ui.onNodeWithTag("server-name").performTextReplacement("Work")

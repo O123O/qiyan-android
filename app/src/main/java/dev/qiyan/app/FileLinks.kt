@@ -33,7 +33,21 @@ private val controls = Regex("""[\p{Cc}\p{Cf}\\]""")
 private val scheme = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*:""")
 private val position = Regex(""":\d{1,9}(:\d{1,9})?$""")
 private val markdownLink = Regex("""!?\[[^\]\n]{0,256}\]\(<?([^<>\n)]{1,2048})>?\)""")
-private val token = Regex("""[^，。；：（）「」【】、\s`<>"'\[\](){}]+""")
+private val token = Regex("""[^，。；：（）「」【】、\s`<>"'\[\]{}]+""")
+
+// Keep balanced parentheses inside a URL or file name. The first unmatched
+// closing parenthesis belongs to the surrounding prose or Markdown syntax.
+private fun targetEnd(text: String, start: Int, limit: Int): Int {
+    var depth = 0
+    for (i in start until limit) {
+        when (text[i]) {
+            '(' -> depth++
+            ')' -> if (depth == 0) return i else depth--
+            '\n', '<', '>' -> return i
+        }
+    }
+    return limit
+}
 
 internal fun destination(raw: String, explicit: Boolean = true): Destination? {
     if (raw.isBlank() || raw.length > 2048 || controls.containsMatchIn(raw) || raw.startsWith("//"))
@@ -91,32 +105,49 @@ internal fun inlineReferences(body: String): List<InlineReference> {
     fun scan(start: Int, end: Int) {
         if (end <= start || found.size >= 128) return
         for (m in token.findAll(text.substring(start, end))) {
-            if (m.value.length > 2048) continue
-            val candidate = m.value.trimEnd(',', '.', ';', '!', '?', '*', '~').trimStart('*', '~')
-            if (
-                candidate.isEmpty() ||
-                    ('.' !in candidate && '/' !in candidate && candidate !in specialNames)
-            )
-                continue
-            val target = destination(candidate, false) ?: continue
-            val offset = start + m.range.first + m.value.indexOf(candidate)
-            found += InlineReference(offset, offset + candidate.length, target)
-            if (found.size >= 128) break
+            val raw = m.value
+            if (raw.length > 2048) continue
+            var at = 0
+            // Bound rescans of nested prose prefixes to linear work per token.
+            var remaining = 3 * raw.length
+            while (at < raw.length) {
+                if (raw[at] in "*~()") {
+                    at++
+                    continue
+                }
+                val stop = targetEnd(raw, at, raw.length)
+                val candidate = raw.substring(at, stop).trimEnd(',', '.', ';', '!', '?', '*', '~')
+                val target = if ('.' in candidate || '/' in candidate || candidate in specialNames)
+                    destination(candidate, false) else null
+                if (target != null) {
+                    val offset = start + m.range.first + at
+                    found += InlineReference(offset, offset + candidate.length, target)
+                    if (found.size >= 128) return
+                }
+                // In prose like see(docs/a.md), the prefix isn't part of a link.
+                remaining -= stop - at
+                val open = if (target == null && remaining > 0) candidate.indexOf('(') else -1
+                at = if (open >= 0) at + open + 1 else stop + 1
+            }
         }
     }
     var start = 0
     for (match in markdownLink.findAll(text)) {
+        if (match.range.first < start) continue
+        val pathStart = match.groups[1]!!.range.first
+        val pathEnd = targetEnd(text, pathStart, minOf(text.length, pathStart + 2049))
+        val close = if (text.getOrNull(pathEnd) == '>') pathEnd + 1 else pathEnd
+        if (text.getOrNull(close) != ')') continue
         scan(start, match.range.first)
         if (found.size >= 128) break
         val label = match.range.first + match.value.indexOf('[') + 1
         val end = match.range.first + match.value.indexOf(']')
-        val path = match.groups[1]!!
-        destination(path.value.substringBefore(" \"").trim())?.let {
+        destination(text.substring(pathStart, pathEnd).substringBefore(" \"").trim())?.let {
             found +=
                 if (label < end) InlineReference(label, end, it)
-                else InlineReference(path.range.first, path.range.last + 1, it)
+                else InlineReference(pathStart, pathEnd, it)
         }
-        start = match.range.last + 1
+        start = close + 1
     }
     scan(start, text.length)
     return found

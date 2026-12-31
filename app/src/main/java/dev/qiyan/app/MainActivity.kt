@@ -156,13 +156,13 @@ class MainActivity : ComponentActivity() {
     private val prompts = UnlockPrompts()
     private var unlockError by mutableStateOf<String?>(null)
 
-    private fun lockScreen() {
+    private fun lockScreen(quickReturn: Boolean = false) {
         prompts.reset()
         unlockError = null
         gated = client.alerts.locked
         if (gated) {
             client.hosts.foreground(false)
-            screen.stop()
+            screen.stop(quickReturn)
         }
     }
 
@@ -220,8 +220,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         unregisterReceiver(screenEvents)
-        lockScreen()
-        if (!isChangingConfigurations) screen.stop()
+        val quickReturn = !isFinishing && deviceReady()
+        lockScreen(quickReturn)
+        if (!isChangingConfigurations) screen.stop(quickReturn)
         super.onStop()
     }
 
@@ -453,13 +454,14 @@ private fun Conversations(client: Client, projectScroll: LazyListState) {
             ) {
                 Box(Modifier.weight(1f)) { ServerPicker(client) }
                 Spacer(Modifier.width(10.dp))
-                Status(
-                    when {
-                        client.online -> "online"
-                        client.lookupFailed -> "DNS failed"
-                        else -> "reconnecting"
-                    }
-                )
+                if (!client.resuming)
+                    Status(
+                        when {
+                            client.online -> "online"
+                            client.lookupFailed -> "DNS failed"
+                            else -> "reconnecting"
+                        }
+                    )
                 Spacer(Modifier.width(4.dp))
                 IconButton(
                     onClick = {
@@ -738,11 +740,12 @@ private fun Chat(client: Client, s: Session) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    if (client.showingCache && !client.online) "${client.name} · Cached · Reconnecting…"
+                    if (client.showingCache && client.resuming) "${client.name} · Cached"
+                    else if (client.showingCache && !client.online) "${client.name} · Cached · Reconnecting…"
                     else if (client.showingCache && !client.loading) "${client.name} · Cached · Refresh failed"
                     else if (client.showingCache) "${client.name} · Cached · Updating…"
                     else if (client.lookupFailed) "Cannot resolve server name"
-                    else if (!client.online) "Reconnecting…"
+                    else if (!client.online && !client.resuming) "Reconnecting…"
                     else
                         listOf(client.name, s.status, s.model.ifBlank { s.provider }, s.effort)
                             .filter { it.isNotEmpty() }
@@ -752,7 +755,7 @@ private fun Chat(client: Client, s: Session) {
                     maxLines = 1,
                 )
             }
-            if (client.error != null || !client.online || (client.showingCache && !client.loading))
+            if (!client.resuming && (client.error != null || !client.online || (client.showingCache && !client.loading)))
                 IconButton(onClick = client::refresh) {
                     Icon(Icons.Default.Refresh, "Refresh conversation")
                 }
@@ -808,7 +811,7 @@ private fun Chat(client: Client, s: Session) {
                     item("older") {
                         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                             TextButton(
-                                enabled = client.online && !client.loading,
+                                enabled = client.activeSubscription != null && !client.loading,
                                 onClick = client::older,
                             ) {
                                 Text(if (client.loading) "Loading…" else "Load older")
@@ -904,10 +907,10 @@ internal fun Paragraph(
                 .semantics { text = AnnotatedString(body) },
         onReset = {
             it.tag = null
-            it.fileMenu = null
+            it.linkMenu = null
         },
         update = { view ->
-            view.fileMenu = open?.menu
+            view.linkMenu = open?.menu
             view.setTextColor(color)
             view.setLinkTextColor(linkColor)
             val signature = listOf(layout ?: body, plain, open != null, dark)
@@ -960,7 +963,7 @@ private fun Composer(client: Client, s: Session, onSend: () -> Unit) {
                         color = colors.error,
                         style = MaterialTheme.typography.bodyMedium,
                     )
-                    if (!client.online && !client.sending)
+                    if (!client.online && !client.resuming && !client.sending)
                         TextButton(onClick = client::refresh) { Text("Reconnect") }
                 }
             }
@@ -1087,7 +1090,7 @@ private fun Bubble(
                 ) {
                     Row(
                         Modifier.clip(CircleShape)
-                            .clickable(enabled = client.online && !client.showingCache) {
+                            .clickable(enabled = client.activeSubscription != null && !client.showingCache) {
                                 client.showTrace(s, row.turn)
                             }
                             .padding(horizontal = 8.dp, vertical = 6.dp),
@@ -1159,37 +1162,46 @@ private fun Bubble(
 }
 
 @Composable
-private fun CopyMessage(body: String) {
+internal fun copyAction(body: String, onCopied: () -> Unit): () -> Unit {
     val clipboard = LocalClipboard.current
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
-    var copied by remember { mutableStateOf(false) }
-    IconButton(
-        onClick = {
-            scope.launch {
-                try {
-                    val data = ClipData.newPlainText("QiYan", body)
-                    data.description.extras =
-                        android.os.PersistableBundle().apply {
-                            putBoolean("android.content.extra.IS_SENSITIVE", true)
-                        }
-                    clipboard.setClipEntry(ClipEntry(data))
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    android.widget.Toast.makeText(
-                            context,
-                            "Could not copy. Select a shorter passage.",
-                            android.widget.Toast.LENGTH_SHORT,
-                        )
-                        .show()
-                    return@launch
-                }
-                copied = true
-                kotlinx.coroutines.delay(1600)
-                copied = false
+    return {
+        scope.launch {
+            try {
+                val data = ClipData.newPlainText("QiYan", body)
+                data.description.extras =
+                    android.os.PersistableBundle().apply {
+                        putBoolean("android.content.extra.IS_SENSITIVE", true)
+                    }
+                clipboard.setClipEntry(ClipEntry(data))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                android.widget.Toast.makeText(
+                        context,
+                        "Could not copy. Select a shorter passage.",
+                        android.widget.Toast.LENGTH_SHORT,
+                    )
+                    .show()
+                return@launch
             }
-        },
+            onCopied()
+        }
+    }
+}
+
+@Composable
+private fun CopyMessage(body: String) {
+    var copied by remember { mutableStateOf(false) }
+    if (copied) {
+        LaunchedEffect(Unit) {
+            kotlinx.coroutines.delay(1600)
+            copied = false
+        }
+    }
+    IconButton(
+        onClick = copyAction(body) { copied = true },
         modifier = Modifier.size(40.dp),
     ) {
         if (copied) Icon(Icons.Default.Check, "Copied", Modifier.size(17.dp), tint = muted)

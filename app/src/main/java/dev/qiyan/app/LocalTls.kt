@@ -1,6 +1,9 @@
 package dev.qiyan.app
 
+import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.security.KeyStore
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
@@ -11,7 +14,10 @@ import javax.net.ssl.SSLException
 import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import okhttp3.Call
 import okhttp3.Dns
+import okhttp3.EventListener
+import okhttp3.Protocol
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 
@@ -68,8 +74,8 @@ internal fun OkHttpClient.withCertificate(encoded: String?): OkHttpClient {
         .build()
 }
 
-// Android may multicast another .local lookup whenever the HTTP pool goes idle,
-// even with a healthy chat socket. Scope the peer to one pinned hostname.
+// Android may repeat a DNS or multicast lookup whenever the HTTP pool goes idle,
+// even with a healthy chat socket. Scope the peer to one pinned hostname and network.
 // Only the resolver changes. TLS still checks the original name and certificate.
 internal fun OkHttpClient.sessionTransport(
     origin: String,
@@ -80,53 +86,99 @@ internal fun OkHttpClient.sessionTransport(
     if (certificate == null) return this
     val transport = withCertificate(certificate)
     val host = origin.toHttpUrl().host
-    if (!host.endsWith(".local")) return transport
-    val local = SessionDns(host, transport.dns, network(), savedPeer)
-    return transport
-        .newBuilder()
-        .dns(local)
-        .addNetworkInterceptor { chain ->
-            val response = chain.proceed(chain.request())
-            // Only the TLS peer supplies the address. Never take it from headers.
-            if (response.handshake != null && response.request.url.host == host)
-                local.peer = chain.connection()?.route()?.socketAddress?.address
-            response
-        }
-        .build()
+    val scope = network()
+    if (scope == null) return transport
+    val local = SessionDns(host, transport.dns, scope, savedPeer, network)
+    return transport.newBuilder().dns(local).eventListener(local).build()
 }
 
-// A new login can use the last verified IPv4 peer on the same Wi-Fi network.
-// Do not persist scoped IPv6 addresses or any DNS information for public servers.
 internal val OkHttpClient.localPeerHint: String?
-    get() {
-        val local = dns as? SessionDns ?: return null
-        val network = local.network ?: return null
-        val bytes = local.peer?.address?.takeIf { it.size == 4 } ?: return null
-        return "$network/" + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-    }
+    get() = (dns as? SessionDns)?.hint
 
-private class SessionDns(
+private const val IDLE_MS = 10 * 60_000L
+private const val MAX_AGE_MS = 60 * 60_000L
+
+internal class SessionDns(
     private val host: String,
     private val system: Dns,
-    val network: String?,
+    private val network: String,
     saved: String?,
-) : Dns {
-    @Volatile
-    var peer: InetAddress? =
-        if (network != null && saved != null && saved.startsWith("$network/"))
-            runCatching {
-                val bytes = Base64.getUrlDecoder().decode(saved.substringAfter('/'))
-                require(bytes.size == 4)
-                InetAddress.getByAddress(bytes)
-            }
-                .getOrNull()
-        else null
+    private val currentNetwork: () -> String?,
+    private val clock: () -> Long = System::currentTimeMillis,
+) : EventListener(), Dns {
+    private data class Peer(val address: InetAddress, val first: Long, val last: Long) {
+        fun fresh(now: Long) = now - last in 0 until IDLE_MS && now - first in 0 until MAX_AGE_MS
+    }
+
+    private fun persistable(ip: InetAddress) =
+        ip.address.size == 4 && (ip.isSiteLocalAddress || (host.endsWith(".local") && ip.isLoopbackAddress))
+
+    // Retain the original scoped IPv6 address, including its interface, in memory only.
+    private fun reusable(ip: InetAddress) = persistable(ip) ||
+        (host.endsWith(".local") && (ip.isLinkLocalAddress || ip.address.size == 16))
+
+    @Volatile var onInvalidated: (() -> Unit)? = null
+
+    // The pairing owns this hint. Boot count and Android network handle identify its
+    // Wi-Fi or VPN connection. Older, untimed hints expire on upgrade.
+    @Volatile private var peer: Peer? =
+        if (saved == null) null
+        else runCatching {
+            val parts = saved.split('/')
+            require(parts.size == 4 && parts[0] == network)
+            val ip = InetAddress.getByAddress(Base64.getUrlDecoder().decode(parts[3]))
+            require(persistable(ip))
+            Peer(ip, parts[1].toLong(), parts[2].toLong()).takeIf { it.fresh(clock()) }
+        }.getOrNull()
+
+    val hint: String?
+        get() {
+            val current = peer?.takeIf { it.fresh(clock()) } ?: return null
+            if (!persistable(current.address)) return null
+            return "$network/${current.first}/${current.last}/" +
+                Base64.getUrlEncoder().withoutPadding().encodeToString(current.address.address)
+        }
+
+    // This listener belongs only to the direct, pinned HTTPS client. connectEnd
+    // follows TLS verification for new HTTPS connections. Pooled requests and DNS
+    // hits alone cannot renew an address.
+    override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) {
+        val url = call.request().url
+        if (url.isHttps && url.host == host && protocol != null)
+            inetSocketAddress.address?.let(::verified)
+    }
+
+    override fun connectFailed(
+        call: Call,
+        inetSocketAddress: InetSocketAddress,
+        proxy: Proxy,
+        protocol: Protocol?,
+        ioe: IOException,
+    ) {
+        if (call.request().url.host == host) inetSocketAddress.address?.let(::failed)
+    }
+
+    @Synchronized
+    internal fun verified(address: InetAddress) {
+        val now = clock()
+        if (!reusable(address) || network != currentNetwork()) return failed()
+        val first = peer?.takeIf { it.address == address }?.first ?: now
+        peer = Peer(address, first, now)
+    }
+
+    @Synchronized
+    internal fun failed(address: InetAddress? = null) {
+        val current = peer ?: return
+        if (address != null && address != current.address) return
+        peer = null
+        onInvalidated?.invoke()
+    }
 
     override fun lookup(hostname: String): List<InetAddress> {
-        if (hostname == host)
-            peer?.let {
-                return listOf(it)
-            }
+        if (hostname == host) peer?.let {
+            if (it.fresh(clock()) && network == currentNetwork()) return listOf(it.address)
+            failed(it.address)
+        }
         return system.lookup(hostname)
     }
 }

@@ -5,6 +5,26 @@ import org.junit.Test
 
 class FileLinksTest {
     @Test
+    fun balancedParenthesesBelongToTheTarget() {
+        val url = "https://example.org/wiki/Foo_(bar)"
+        assertEquals(listOf(destination(url), Destination.File("docs/a(1).md")),
+            destinations("($url). [Doc](docs/a(1).md)"))
+        assertEquals(listOf(destination(url)), destinations("[Wiki]($url)"))
+        assertEquals(listOf(Destination.File("docs/a(1).md")), destinations("(docs/a(1).md)"))
+        assertEquals(listOf(Destination.File("docs/a.md"), destination(url)),
+            destinations("see(docs/a.md) see($url)"))
+        assertEquals(listOf(Destination.File("one.md"), Destination.File("two.md")),
+            destinations("(one.md),(two.md)"))
+    }
+
+    @Test
+    fun rejectedNestedPrefixesStillAllowFollowingLinks() {
+        val invalid = "a(".repeat(1022) + ".z"
+        val text = (invalid + " ").repeat(32) + "Notes.md"
+        assertEquals(listOf(Destination.File("Notes.md")), destinations(text))
+    }
+
+    @Test
     fun filesAndLinksAreDistinct() {
         val items =
             destinations(

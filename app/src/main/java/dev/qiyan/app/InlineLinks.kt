@@ -15,7 +15,7 @@ import kotlin.math.abs
 
 internal class MessageLinks(
     val open: (Destination) -> Unit,
-    val menu: ((Destination.File) -> Unit)?,
+    val menu: (Destination) -> Unit,
 )
 
 private class MessageLink(
@@ -29,17 +29,16 @@ private class MessageLink(
 // LinkMovementMethod interferes with long-press selection and dragging handles.
 internal class MessageText(context: Context) : TextView(context) {
     private var down: ClickableSpan? = null
-    var fileMenu: ((Destination.File) -> Unit)? = null
+    var linkMenu: ((Destination) -> Unit)? = null
 
     override fun performLongClick(): Boolean {
         val span = down as? MessageLink
-        val file = span?.target as? Destination.File
-        val menu = fileMenu
-        if (file == null || menu == null || (text as? Spanned)?.getSpanStart(span) == -1)
+        val menu = linkMenu
+        if (span == null || menu == null || (text as? Spanned)?.getSpanStart(span) == -1)
             return super.performLongClick()
         down = null
         (text as? Spannable)?.let { Selection.removeSelection(it) }
-        menu(file)
+        menu(span.target)
         return true
     }
 
@@ -63,7 +62,14 @@ internal class MessageText(context: Context) : TextView(context) {
         val line = l.getLineForVertical(y.toInt())
         if (x < l.getLineLeft(line) || x > l.getLineRight(line)) return null
         val at = l.getOffsetForHorizontal(line, x)
-        return content.getSpans(at, at, ClickableSpan::class.java).firstOrNull()
+        val spans = content.getSpans(at, at, ClickableSpan::class.java)
+        if (spans.size <= 1) return spans.firstOrNull()
+        // At a shared caret Android returns both adjacent links. Choose the
+        // span whose glyphs are under the finger, including RTL runs.
+        val before = (x < l.getPrimaryHorizontal(at)) != l.isRtlCharAt(at)
+        return spans.firstOrNull {
+            if (before) content.getSpanStart(it) < at else content.getSpanEnd(it) > at
+        }
     }
 
     // Accessibility services activate individual ClickableSpans directly. There
