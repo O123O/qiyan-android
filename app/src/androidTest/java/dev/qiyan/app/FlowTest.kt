@@ -380,6 +380,24 @@ class FlowTest {
                 file.delete()
             }
         }
+        val markdownReport = buildString {
+            repeat(23) { index ->
+                append("# Section $index\n\n| Name | Count | Status |\n|---|---|---|\n")
+                repeat(10) { append("| Example $index | $it | **OK** |\n") }
+                append("\n")
+            }
+        }
+        previewUpload("report.md", markdownReport)
+        awaitText("Show source")
+        awaitText("Example 0")
+        ui.onAllNodesWithTag("table-scroll").onFirst().assertIsDisplayed()
+        ui.onNodeWithTag("markdown-preview").performScrollToIndex(45)
+        awaitText("Example 22")
+        ui.onNodeWithText("Show source").performClick()
+        awaitText(markdownReport)
+        ui.onNodeWithText("Render Markdown").performClick()
+        awaitText("Example 0")
+        tap("Close preview")
         val html = "<h1>QiYan browser fixture</h1>"
         previewUpload("example.HTML", html)
         awaitText("Open HTML in browser?")

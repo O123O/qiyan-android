@@ -52,6 +52,63 @@ class MessageBlocksTest {
     }
 
     @Test
+    fun previewRendersHundredsOfCellsAcrossIndependentTables() {
+        val report = buildString {
+            repeat(23) { index ->
+                append("## Section $index\n\n")
+                append("| Name | Count | Status |\n|---|---|---|\n")
+                repeat(10) { append("| Example $index | $it | **OK** |\n") }
+                append("\n")
+            }
+        }
+        assertEquals(listOf(Block.Source(report)), blocks(report))
+        val parts = previewBlocks(report)
+        assertEquals(23, parts.filterIsInstance<Block.Table>().size)
+        assertEquals(23, parts.filterIsInstance<Block.Prose>().size)
+        assertEquals("Example 22", (parts.last() as Block.Table).rows.last().first())
+    }
+
+    @Test
+    fun longTableKeepsEveryRowAndRepeatsItsHeaders() {
+        val table = "| Name | Count |\n|---|---|\n" +
+            (0..300).joinToString("") { "| Row $it | $it |\n" }
+        val parts = previewBlocks("Intro\n\n$table\nNext")
+        assertEquals(Block.Prose("Intro"), parts.first())
+        assertEquals(Block.Prose("Next"), parts.last())
+        val groups = parts.filterIsInstance<Block.Table>()
+        assertTrue(groups.size > 1)
+        assertTrue(groups.all { it.rows.first() == listOf("Name", "Count") && it.rows.size * 2 <= 96 })
+        assertEquals((0..300).toList(), groups.flatMap { part ->
+            part.rows.drop(1).map { it[1].toInt() }
+        })
+    }
+
+    @Test
+    fun complexTableFallbackIsLocalAndFencedTablesStayLiteral() {
+        val excessive = "| X |\n|---|\n" + "|\$x\$|\n".repeat(40)
+        val normal = "| One | Two |\n|---|---|\n| A | B |"
+        val parts = previewBlocks("## Heading\n\n$excessive\n$normal\n\n```\n$normal\n```")
+        assertEquals(Block.Prose("## Heading"), parts.first())
+        assertEquals(Block.Source(excessive.trimEnd()), parts[1])
+        assertTrue(parts[2] is Block.Table)
+        assertEquals(Block.Code("```\n$normal\n```"), parts.last())
+    }
+
+    @Test
+    fun oversizedPreviewBlocksStayBoundedWithoutLosingSource() {
+        val huge = "x".repeat(100_000)
+        for (raw in listOf("| Name |\n|---|\n| $huge |", "\$\$$huge\$\$", "```\n$huge\n```")) {
+            val parts = previewBlocks(raw)
+            assertTrue(parts.all { it is Block.Source && it.text.length <= 65536 })
+            assertEquals(raw, parts.joinToString("") { (it as Block.Source).text })
+        }
+        val header = "| H ".repeat(24) + "|\n" + "|---".repeat(24) + "|\n"
+        val parts = previewBlocks(header + "|\n".repeat(12000) + "\nend")
+        assertTrue(parts.size <= 2050)
+        assertTrue((parts.last() as Block.Source).text.endsWith("end"))
+    }
+
+    @Test
     fun linksAndCodeStayLiteral() {
         assertTrue(inlineFormulas("[doc](https://example.org/foo/\$id\$/test)").isEmpty())
         assertTrue(inlineFormulas("    echo \$HOME:\$PATH").isEmpty())

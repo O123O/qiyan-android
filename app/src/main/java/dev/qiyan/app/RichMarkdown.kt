@@ -33,34 +33,39 @@ internal fun Markdown(body: String, open: MessageLinks? = null) {
     val parts = remember(body) { blocks(body) }
     for ((index, part) in parts.withIndex()) {
         if (index != 0) Spacer(Modifier.height(10.dp))
-        when (part) {
-            is Block.Source -> SourceText(part.text)
-            is Block.Prose -> Paragraph(part.text, open)
-            is Block.Code ->
-                Box(
-                    Modifier.fillMaxWidth()
-                        .testTag("code-scroll")
-                        .horizontalScroll(rememberScrollState())
-                ) {
-                    Paragraph(part.source, null, code = true)
-                }
-            is Block.Equation ->
-                Row(
-                    Modifier.fillMaxWidth()
-                        .testTag("equation-scroll")
-                        .horizontalScroll(rememberScrollState())
-                        .padding(vertical = 6.dp)
-                ) {
-                    if (renderable(part.tex))
-                        Latex(
-                            part.tex,
-                            Modifier.testTag("display-formula"),
-                            LatexConfig(fontSize = 19.sp, accessibilityEnabled = true),
-                        )
-                    else SelectionContainer { Text(part.tex, fontFamily = FontFamily.Monospace) }
-                }
-            is Block.Table -> DataTable(part.rows, open)
-        }
+        MarkdownBlock(part, open)
+    }
+}
+
+@Composable
+internal fun MarkdownBlock(part: Block, open: MessageLinks? = null) {
+    when (part) {
+        is Block.Source -> SourceText(part.text)
+        is Block.Prose -> Paragraph(part.text, open)
+        is Block.Code ->
+            Box(
+                Modifier.fillMaxWidth()
+                    .testTag("code-scroll")
+                    .horizontalScroll(rememberScrollState())
+            ) {
+                Paragraph(part.source, null, code = true)
+            }
+        is Block.Equation ->
+            Row(
+                Modifier.fillMaxWidth()
+                    .testTag("equation-scroll")
+                    .horizontalScroll(rememberScrollState())
+                    .padding(vertical = 6.dp)
+            ) {
+                if (renderable(part.tex))
+                    Latex(
+                        part.tex,
+                        Modifier.testTag("display-formula"),
+                        LatexConfig(fontSize = 19.sp, accessibilityEnabled = true),
+                    )
+                else SelectionContainer { Text(part.tex, fontFamily = FontFamily.Monospace) }
+            }
+        is Block.Table -> DataTable(part.rows, open)
     }
 }
 

@@ -568,9 +568,17 @@ private fun TextFile(file: Destination.File, item: FileResult.Ready) {
                 Text(if (rendered) "Show source" else "Render Markdown")
             }
         if (rendered) {
-            val chunks = remember(text) { markdownChunks(text) }
-            LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 14.dp)) {
-                items(chunks) { Markdown(it) }
+            val parts by produceState<List<Block>?>(null, text) {
+                value = withContext(Dispatchers.Default) { previewBlocks(text) }
+            }
+            val content = parts
+            if (content == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            else LazyColumn(
+                Modifier.fillMaxWidth().testTag("markdown-preview"),
+                contentPadding = PaddingValues(vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(content, contentType = { it.javaClass }) { MarkdownBlock(it) }
             }
         } else {
             Column(

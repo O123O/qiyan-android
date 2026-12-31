@@ -59,7 +59,64 @@ internal fun blocks(body: String): List<Block> {
     return parts
 }
 
-private fun splitBlocks(body: String): List<Block> {
+// File previews compose one block at a time. A table in a later section
+// must not consume the budget of the section currently on screen.
+internal fun previewBlocks(text: String): List<Block> = buildList {
+    for (part in splitBlocks(text, preview = true)) {
+        when (part) {
+            is Block.Prose -> for (chunk in markdownChunks(part.text)) {
+                add(if (deepQuote.containsMatchIn(chunk)) Block.Source(chunk) else Block.Prose(chunk))
+            }
+            is Block.Code ->
+                if (part.source.length <= 65536) add(part)
+                else markdownChunks(part.source).forEach { add(Block.Source(it)) }
+            is Block.Source -> markdownChunks(part.text).forEach { add(Block.Source(it)) }
+            is Block.Table, is Block.Equation -> add(part)
+        }
+    }
+}
+
+// Each group is one lazy item. Its header repeats when a long table continues.
+// Inspect the header once and limit the total text and formula work per group.
+private fun MutableList<Block>.previewTable(
+    lines: List<String>,
+    start: Int,
+    header: List<String>,
+    maxParts: Int,
+): Int {
+    fun isRow(index: Int) =
+        index < lines.size && '|' in lines[index] && !lines[index].fence()
+
+    val headerSize = lines[start].length + lines[start + 1].length + 1
+    val unsafeHeader = headerSize > 4096 || header.any { deepQuote.containsMatchIn(it) }
+    val headerMath = if (unsafeHeader) 0 else header.sumOf { inlineFormulas(it).size }
+    val maxRows = 96 / header.size
+    var next = start + 2
+    do {
+        val first = next
+        val group = mutableListOf(header)
+        var unsafe = unsafeHeader
+        var length = headerSize
+        var math = headerMath
+        while (next - first < maxRows - 1 && isRow(next)) {
+            val line = lines[next++]
+            length += line.length + 1
+            if (unsafe || length > 65536 || math > 24) continue
+            val row = cells(line)
+            unsafe = row.size > header.size || row.any { deepQuote.containsMatchIn(it) }
+            if (!unsafe) math += row.sumOf { inlineFormulas(it).size }
+            group.add(row)
+        }
+        if (unsafe || length > 65536 || math > 24) {
+            val from = if (first == start + 2) start else first
+            add(Block.Source(lines.subList(from, next).joinToString("\n")))
+        } else add(Block.Table(group))
+    } while (size < maxParts && isRow(next))
+    return next
+}
+
+private fun splitBlocks(body: String, preview: Boolean = false): List<Block> {
+    val maxParts = if (preview) 2048 else 96
     if (
         !(body.contains('|') ||
             body.contains("```") ||
@@ -77,7 +134,7 @@ private fun splitBlocks(body: String): List<Block> {
         val prose = lines.subList(from, i).joinToString("\n").trim('\n')
         var start = 0
         for (m in embeddedDisplay.findAll(prose)) {
-            if (parts.size >= 96) break
+            if (parts.size >= maxParts) break
             val tex = m.groups[1]?.value ?: m.groups[2]?.value ?: continue
             prose
                 .substring(start, m.range.first)
@@ -88,7 +145,7 @@ private fun splitBlocks(body: String): List<Block> {
         }
         prose.substring(start).takeIf { it.isNotBlank() }?.let { parts.add(Block.Prose(it)) }
     }
-    while (i < lines.size && parts.size < 96) {
+    while (i < lines.size && parts.size < maxParts) {
         val line = lines[i].trim()
         if (line.startsWith("```") || line.startsWith("~~~")) {
             val fence = line.takeWhile { it == line.first() }
@@ -117,9 +174,9 @@ private fun splitBlocks(body: String): List<Block> {
             }
             if (last < lines.size && !lines[last].fence() && lines[last].trimEnd().endsWith(end)) {
                 flush()
-                val formula =
-                    lines.subList(i, last + 1).joinToString("\n").trim().drop(2).dropLast(2).trim()
-                parts.add(Block.Equation(formula))
+                val source = lines.subList(i, last + 1).joinToString("\n")
+                if (preview && source.length > 65536) parts.add(Block.Source(source))
+                else parts.add(Block.Equation(source.trim().drop(2).dropLast(2).trim()))
                 i = last + 1
                 from = i
                 continue
@@ -134,8 +191,14 @@ private fun splitBlocks(body: String): List<Block> {
             ) {
                 flush()
                 val start = i
-                val rows = mutableListOf(cells(line))
+                val header = cells(line)
                 i += 2
+                if (preview) {
+                    i = parts.previewTable(lines, start, header, maxParts)
+                    from = i
+                    continue
+                }
+                val rows = mutableListOf(header)
                 while (i < lines.size && '|' in lines[i] && !lines[i].fence()) {
                     if (rows.size * divider.size <= 400) rows.add(cells(lines[i]))
                     i++
@@ -150,8 +213,12 @@ private fun splitBlocks(body: String): List<Block> {
         }
         i++
     }
-    i = lines.size
-    flush()
+    if (preview && i < lines.size) {
+        parts.add(Block.Source(lines.subList(from, lines.size).joinToString("\n")))
+    } else {
+        i = lines.size
+        flush()
+    }
     return parts.ifEmpty { listOf(Block.Prose(body)) }
 }
 
