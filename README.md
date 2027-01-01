@@ -14,7 +14,7 @@ The same APK works with every compatible QiYan server. You can pair without a Go
 
 ## Install
 
-[Download the signed APK and its checksum](https://github.com/O123O/qiyan-android/releases/tag/v0.7.13). Verify the download with `sha256sum -c QiYan-0.7.13.apk.sha256` from the directory containing both files. To verify the signing certificate, run `apksigner verify --print-certs QiYan-0.7.13.apk` and compare its SHA-256 fingerprint with the release notes.
+[Download the signed APK and its checksum](https://github.com/O123O/qiyan-android/releases/tag/v0.7.14). Verify the download with `sha256sum -c QiYan-0.7.14.apk.sha256` from the directory containing both files. To verify the signing certificate, run `apksigner verify --print-certs QiYan-0.7.14.apk` and compare its SHA-256 fingerprint with the release notes.
 
 To check your installed app version and build number, open **Connection settings** from the Conversations screen. The pairing screen also shows them before you link your first server.
 
@@ -74,6 +74,8 @@ The Web UI goes idle when hidden, unfocused or unused for two minutes. You can l
 
 ## Reading messages and files
 
+- **Waiting for Cursor** or **Waiting for worker** means QiYan has your message and is waiting for the worker to take it. With a server that supports shared pending messages, you can see it on both Android and the Web UI, including after reconnecting. Sending it again could create a duplicate. The server keeps up to 20 pending messages per worker in memory. Restarting the server clears these indicators.
+- Tap **2 subagents running** above the composer to expand the live list. Each row shows a task label and the model reported by Cursor or Pi with mypi. The list updates as work finishes. Older servers and providers that omit the model show **Model not reported**. Tap the count again to collapse it.
 - With an updated server, opening a chat loads the six latest messages. Tap **Load older** for six more. Live messages continue to arrive while you read. Older servers keep their default page size. QiYan 1.14.0 or later supports smaller pages, precise reply timestamps and reuse of unchanged messages.
 - When you leave a chat, QiYan keeps up to six completed messages in memory for quick reopening. The four most recent chats share a 5 MiB budget across servers. **Cached** means the server has yet to confirm the displayed messages. Recent previews are cleared when Android requests memory, a server is unlinked or the app process exits. QiYan never writes this chat cache to disk.
 - Long-press text to select a passage. Use **Show message source** on an agent reply for exact Markdown or to select across blocks. **Copy message** copies the entire original message. Swipe wide tables, code blocks and display equations sideways.

@@ -67,6 +67,45 @@ class FlowTest {
     }
 
     @Test
+    fun pendingBrowserSend() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val ctx = inst.targetContext
+        if (android.os.Build.VERSION.SDK_INT >= 37)
+            inst.uiAutomation.grantRuntimePermission(ctx.packageName, LOCAL)
+        pair("control")
+        ui.onNodeWithText("mobile").performClick()
+        awaitText("Trace")
+        val id = java.util.UUID.randomUUID()
+        val req =
+            Request.Builder()
+                .url("$base/api/input")
+                .header("Cookie", "qiyan_web_token=fixture-only")
+                .header("Content-Type", "application/json")
+                .post(
+                    """{"text":"delayed steer","target":"mobile","clientInputId":"$id"}""".toRequestBody()
+                )
+                .build()
+        http.newCall(req).execute().use { assertTrue(it.isSuccessful) }
+        awaitText("Waiting for Cursor")
+        val client = ctx.hosts.current!!
+        ui.runOnIdle {
+            assertEquals(1, client.rows.count { it.body == "delayed steer" && it.state == "pending" })
+            val worker = client.selected!!
+            client.select(null)
+            client.select(worker)
+        }
+        ui.waitUntil(8000) { !client.showingCache && client.rows.any { it.state == "pending" } }
+        ui.onNodeWithText("Waiting for Cursor").assertIsDisplayed()
+        awaitText("All done. delayed steer")
+        ui.onNodeWithText("Waiting for Cursor").assertDoesNotExist()
+        ui.runOnIdle {
+            assertEquals(1, client.rows.count { it.body == "delayed steer" && it.state == "complete" })
+            client.disconnect()
+        }
+        awaitText("Link to QiYan")
+    }
+
+    @Test
     fun richMessages() {
         val inst = InstrumentationRegistry.getInstrumentation()
         val context = inst.targetContext

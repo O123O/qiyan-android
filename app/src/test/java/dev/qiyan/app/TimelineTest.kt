@@ -11,6 +11,27 @@ class TimelineTest {
     private val events = examples("events")
 
     @Test
+    fun agentModelsNeverShiftToAnotherTaskOrSurviveAnEmptySnapshot() {
+        val timeline = Timeline()
+        val event = events.getJSONObject(4)
+        val tasks = event.getJSONObject("tasks")
+        tasks.put("agents", JSONArray("""[{"model":"small"},{"description":"Review","model":"pi/large"}]"""))
+        assertTrue(timeline.apply(event))
+        assertEquals("Testing · 1 scheduled", timeline.state)
+        assertEquals(listOf(AgentInfo("Subagent 1", "small"), AgentInfo("Review", "pi/large")),
+            timeline.tasks!!.agents)
+        tasks.remove("agents")
+        timeline.apply(event)
+        assertEquals(AgentInfo("Subagent 1", null), timeline.tasks!!.agents.first())
+        tasks.put("subagents", 1000000)
+        timeline.apply(event)
+        assertEquals(32, timeline.tasks!!.agents.size)
+        timeline.apply(JSONObject("""{"type":"state"}"""))
+        assertNull(timeline.tasks)
+        assertTrue(timeline.state.isEmpty())
+    }
+
+    @Test
     fun cachedRowsRequireAnExactMatchInsideAnAtomicReset() {
         val timeline = Timeline()
         val reuse = events.getJSONObject(events.length() - 1).put("seq", 2)

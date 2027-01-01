@@ -116,6 +116,32 @@ private val revisionPattern = Regex("[A-Za-z0-9+/]{43}=")
 private fun JSONObject.cursor() =
     if (optBoolean("hasOlder") && !isNull("olderCursor")) getString("olderCursor") else null
 
+internal data class AgentInfo(val description: String, val model: String?)
+
+internal data class RunningTasks(val background: Int, val subagents: Int, val agents: List<AgentInfo>) {
+    val summary = listOfNotNull(
+        if (background == 1) "1 background task" else if (background > 1) "$background background tasks" else null,
+        if (subagents == 1) "1 subagent" else if (subagents > 1) "$subagents subagents" else null,
+    ).joinToString(", ") + " running"
+}
+
+internal fun JSONObject.runningTasks(): RunningTasks? {
+    val background = optInt("background").coerceAtLeast(0)
+    val count = optInt("subagents").coerceAtLeast(0)
+    if (background == 0 && count == 0) return null
+    val details = optJSONArray("agents")
+    // Old servers can mix shell commands and subagents in the description list.
+    val labels = if (background == 0 && details == null) optJSONArray("descriptions") else null
+    return RunningTasks(background, count, List(minOf(count, 32)) { i ->
+        val agent = details?.optJSONObject(i)
+        val label = agent?.opt("description") as? String ?: labels?.opt(i) as? String
+        AgentInfo(
+            label?.trim()?.takeIf { it.isNotEmpty() }?.take(256) ?: "Subagent ${i + 1}",
+            (agent?.opt("model") as? String)?.trim()?.takeIf { it.isNotEmpty() }?.take(128),
+        )
+    })
+}
+
 // A reset can span many frames. Keep the previous view intact until reset-end.
 class Timeline {
     private val data = mutableMapOf<String, Row>()
@@ -127,6 +153,9 @@ class Timeline {
         private set
 
     var state = ""
+        private set
+
+    internal var tasks: RunningTasks? = null
         private set
 
     var seq = 0L
@@ -165,13 +194,10 @@ class Timeline {
     fun apply(event: JSONObject, cached: List<Row> = emptyList()): Boolean {
         val type = event.getString("type")
         if (type == "state") {
-            val tasks = event.optJSONObject("tasks")
+            tasks = event.optJSONObject("tasks")?.runningTasks()
             state =
                 listOfNotNull(
                         event.optJSONObject("activity")?.optString("text"),
-                        tasks?.let {
-                            "${it.optInt("background")} tasks · ${it.optInt("subagents")} subagents"
-                        },
                         event.optJSONObject("schedule")?.let { "${it.optInt("count")} scheduled" },
                     )
                     .joinToString(" · ")

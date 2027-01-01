@@ -122,6 +122,9 @@ class Client(private val app: QiYanApp, val route: String) {
     var status by mutableStateOf("")
         private set
 
+    internal var tasks by mutableStateOf<RunningTasks?>(null)
+        private set
+
     var error by mutableStateOf<String?>(null)
     var connectionError by mutableStateOf<String?>(null)
     var trace by mutableStateOf<String?>(null)
@@ -250,6 +253,7 @@ class Client(private val app: QiYanApp, val route: String) {
     }
 
     private fun close() {
+        tasks = null
         acknowledged = false
         idleClose?.cancel()
         idleClose = null
@@ -567,6 +571,7 @@ class Client(private val app: QiYanApp, val route: String) {
         loading = old != null
         history = false
         status = ""
+        tasks = null
         trace = null
         rows = emptyList()
         showingCache = false
@@ -596,6 +601,7 @@ class Client(private val app: QiYanApp, val route: String) {
     }
 
     private fun subscribe() {
+        tasks = null
         acknowledged = false
         val session = selected?.takeIf { app.canStream(this) }
         if (session == null) {
@@ -701,6 +707,7 @@ class Client(private val app: QiYanApp, val route: String) {
             }
             "ended" ->
                 if (e.optString("subscriptionId") == subscription) {
+                    tasks = null
                     subscription = ""
                     requested = ""
                     timeline = Timeline()
@@ -725,7 +732,10 @@ class Client(private val app: QiYanApp, val route: String) {
                     retry()
                     return
                 }
-                status = timeline.state
+                if (e.getString("type") == "state") {
+                    status = timeline.state
+                    tasks = timeline.tasks
+                }
                 if (!timeline.resetting && e.has("seq")) {
                     if (e.getString("type") == "reset-end") {
                         pageRequest++

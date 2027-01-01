@@ -902,6 +902,7 @@ private fun Chat(client: Client, s: Session) {
                     color = muted,
                 )
             }
+        client.tasks?.let { TaskStatus(it) }
         if (client.readOnly)
             Text(
                 "Read-only device",
@@ -918,6 +919,50 @@ private fun Chat(client: Client, s: Session) {
 }
 
 private val markup = setOf('*', '_', '#', '>', '~', '`', '[', '\n', '\\')
+
+@Composable
+internal fun TaskStatus(tasks: RunningTasks) {
+    val expandable = tasks.agents.isNotEmpty()
+    var expanded by remember(expandable) { mutableStateOf(false) }
+    val toggle = if (!expandable) Modifier else Modifier
+        .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+        .clickable(
+            role = androidx.compose.ui.semantics.Role.Button,
+            onClickLabel = if (expanded) "Hide subagent models" else "Show subagent models",
+        ) { expanded = !expanded }
+    Row(
+        Modifier.fillMaxWidth().then(toggle).heightIn(min = if (expandable) 48.dp else 32.dp)
+            .padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(8.dp).background(colors.primary, CircleShape))
+        Text(tasks.summary, Modifier.weight(1f).padding(horizontal = 12.dp),
+            fontSize = 13.sp, color = colors.onSurfaceVariant)
+        if (expandable)
+            Icon(if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                null, tint = colors.onSurfaceVariant)
+    }
+    if (expanded) {
+        Column(
+            Modifier.fillMaxWidth().heightIn(max = 160.dp).verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp).padding(bottom = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            tasks.agents.forEach { agent ->
+                Column(
+                    Modifier.fillMaxWidth().background(colors.surfaceContainer, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Text(agent.description, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium)
+                    Text(agent.model ?: "Model not reported", fontSize = 13.sp, lineHeight = 18.sp,
+                        color = if (agent.model != null) colors.primary else muted)
+                }
+            }
+            val remaining = tasks.subagents - tasks.agents.size
+            if (remaining > 0) Text("+$remaining more", color = muted, fontSize = 13.sp)
+        }
+    }
+}
 
 @Composable
 internal fun Paragraph(
@@ -1205,7 +1250,11 @@ private fun Bubble(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CopyMessage(row.body)
                 Text(
-                    if (row.state == "pending") "Queued" else time,
+                    when {
+                        row.state != "pending" -> time
+                        s.provider == "cursor" -> "Waiting for Cursor"
+                        else -> "Waiting for worker"
+                    },
                     Modifier.padding(top = 3.dp, end = 2.dp),
                     color = muted,
                     fontSize = 12.sp,

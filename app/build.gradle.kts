@@ -10,8 +10,8 @@ android {
         applicationId = "dev.qiyan.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 23
-        versionName = "0.7.13"
+        versionCode = 24
+        versionName = "0.7.14"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
