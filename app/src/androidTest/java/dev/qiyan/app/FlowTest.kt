@@ -901,7 +901,27 @@ class FlowTest {
         }
         ui.waitUntil(8000) { home.online && office.online }
         ui.runOnIdle { app.activate(office) }
-        tap("Switch server")
+        fun swipeTo(expected: Client, left: Boolean) {
+            ui.onNodeWithTag("server-pages").performTouchInput {
+                if (left) swipeLeft() else swipeRight()
+            }
+            ui.waitUntil(3000) { app.current === expected }
+            ui.waitForIdle()
+        }
+        ui.onNodeWithTag("server-pages").performTouchInput {
+            swipe(center, center.copy(x = center.x - width * .08f), durationMillis = 420)
+        }
+        ui.waitForIdle()
+        assertSame(office, app.current)
+        ui.onNodeWithTag("server-pages").performTouchInput { swipeUp() }
+        ui.waitForIdle()
+        assertSame(office, app.current)
+        swipeTo(home, true)
+        swipeTo(office, true)
+        swipeTo(home, false)
+        swipeTo(office, false)
+        ui.onNodeWithText("Conversations").performTouchInput { doubleClick() }
+        awaitText("Servers")
         tap("Edit Office")
         ui.onNodeWithTag("server-name").performTextReplacement("Work")
         tap("Violet")
@@ -911,6 +931,36 @@ class FlowTest {
         awaitText("Conversations")
         ui.onNodeWithText("mobile").performClick()
         awaitText("Draft on Home")
+        ui.onNodeWithTag("server-pages").assertDoesNotExist()
+        ui.onNodeWithTag("timeline").performTouchInput { swipeLeft() }
+        ui.waitForIdle()
+        assertSame(home, app.current)
+        ui.onNodeWithTag("chat-heading").assertHasClickAction()
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        awaitText("Servers")
+        ui.onNodeWithText("Home").performClick()
+        ui.onNodeWithText("Servers").assertDoesNotExist()
+        ui.onNodeWithTag("chat-heading").performTouchInput { doubleClick() }
+        awaitText("Servers")
+        ui.onNodeWithText("Work").performClick()
+        awaitText("Conversations")
+        assertSame(office, app.current)
+        assertFalse(home.streaming)
+        assertNull(home.activeSubscription)
+        ui.onNodeWithTag("server-pages").performTouchInput {
+            swipe(center, center.copy(x = center.x + width * .15f), durationMillis = 420)
+        }
+        ui.waitForIdle()
+        assertSame(office, app.current)
+        assertFalse(home.streaming)
+        assertFalse(office.streaming)
+        assertNull(home.activeSubscription)
+        assertNull(office.activeSubscription)
+        swipeTo(home, false)
+        awaitText("Draft on Home")
+        ui.waitUntil(5000) { home.activeSubscription != null }
+        assertFalse(office.streaming)
+        assertNull(office.activeSubscription)
         val manager = ctx.getSystemService(android.app.NotificationManager::class.java)
         // Two generic pushes with the same event ID must survive independently.
         ui.runOnIdle { app.lock(true) }

@@ -1,7 +1,10 @@
 package dev.qiyan.app
 
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -10,9 +13,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -87,17 +94,98 @@ fun NameServer(client: Client, fresh: Boolean = false, close: () -> Unit) {
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+// The centre is always the active pairing. A fresh pager after each switch
+// gives both directions a neighbour, even with only two linked servers.
+internal fun serverPageIndex(current: Int, page: Int, count: Int) =
+    Math.floorMod(current + page - 1, count)
+
 @Composable
-fun ServerPicker(client: Client, modifier: Modifier = Modifier) {
+internal fun ServerPages(client: Client, content: @Composable (Client, Boolean) -> Unit) {
     val owner = client.hosts
-    val colors = MaterialTheme.colorScheme
-    var open by remember { mutableStateOf(false) }
-    var editing by remember { mutableStateOf<Client?>(null) }
+    val routes = owner.routes
+    val index = routes.indexOf(client.route)
+    if (routes.size < 2 || index < 0) {
+        content(client, true)
+        return
+    }
+    val pager = remember(client, routes) { PagerState(currentPage = 1) { 3 } }
+    LaunchedEffect(pager) {
+        snapshotFlow { pager.settledPage }.collect { page ->
+            if (page != 1 && owner.current === client && client.selected == null && owner.routes == routes) {
+                val route = routes[serverPageIndex(index, page, routes.size)]
+                owner.client(route)?.let(owner::activate)
+            }
+        }
+    }
+    HorizontalPager(state = pager, modifier = Modifier.fillMaxSize().testTag("server-pages")) { page ->
+        val target = owner.client(routes[serverPageIndex(index, page, routes.size)]) ?: return@HorizontalPager
+        if (page == 1) content(target, true)
+        else {
+            // A peek must never take taps or expose another server's actions.
+            Box(Modifier.fillMaxSize().focusProperties { canFocus = false }.clearAndSetSemantics {}) {
+                val chat = target.selected
+                if (chat == null) content(target, false)
+                else ChatDestination(target, chat)
+                Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures {} })
+            }
+        }
+    }
+}
+
+// Preview the destination without restoring its cached messages or subscribing.
+@Composable
+private fun ChatDestination(client: Client, chat: Session) {
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Avatar(chat, 54)
+        Spacer(Modifier.height(12.dp))
+        Text(chat.title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(client.name, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(18.dp))
+        ServerDots(client)
+    }
+}
+
+internal fun Modifier.switchOnDoubleTap(client: Client, open: () -> Unit): Modifier =
+    if (client.hosts.routes.size < 2) this
+    else semantics(mergeDescendants = true) {
+        onClick(label = "Switch server") {
+            open()
+            true
+        }
+    }.pointerInput(client) { detectTapGestures(onDoubleTap = { open() }) }
+
+@Composable
+internal fun ServerDots(client: Client) {
+    val routes = client.hosts.routes
+    val index = routes.indexOf(client.route)
+    if (routes.size < 2 || index < 0) return
+    Row(
+        Modifier.semantics { contentDescription = "Server ${index + 1} of ${routes.size}" },
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (routes.size > 6) Text("${index + 1} / ${routes.size}", style = MaterialTheme.typography.labelMedium)
+        else routes.forEachIndexed { i, route ->
+            val server = client.hosts.client(route) ?: return@forEachIndexed
+            val selected = i == index
+            Box(
+                Modifier.size(if (selected) 18.dp else 7.dp, 7.dp)
+                    .background(Color(swatches[server.color]).copy(alpha = if (selected) 1f else .5f), CircleShape)
+            )
+        }
+    }
+}
+
+@Composable
+internal fun ServerButton(client: Client, open: () -> Unit) {
     val accent = Color(swatches[client.color])
     Surface(
-        onClick = { open = true },
-        modifier = modifier.height(40.dp).semantics { contentDescription = "Switch server" },
+        onClick = open,
+        modifier = Modifier.height(40.dp).semantics { contentDescription = "Switch server" },
         color = accent.copy(alpha = .12f),
         shape = CircleShape,
     ) {
@@ -117,9 +205,17 @@ fun ServerPicker(client: Client, modifier: Modifier = Modifier) {
             Icon(Icons.Default.KeyboardArrowDown, null, Modifier.size(20.dp))
         }
     }
-    if (open)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ServerPicker(client: Client, open: Boolean, close: () -> Unit) {
+    val owner = client.hosts
+    val colors = MaterialTheme.colorScheme
+    if (open) {
+        var editing by remember { mutableStateOf<Client?>(null) }
         ModalBottomSheet(
-            onDismissRequest = { open = false },
+            onDismissRequest = close,
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = colors.surface,
         ) {
@@ -145,7 +241,7 @@ fun ServerPicker(client: Client, modifier: Modifier = Modifier) {
                                 Row(
                                     Modifier.weight(1f)
                                         .clickable {
-                                            open = false
+                                            close()
                                             owner.activate(entry)
                                         }
                                         .padding(14.dp),
@@ -216,7 +312,7 @@ fun ServerPicker(client: Client, modifier: Modifier = Modifier) {
                 Spacer(Modifier.height(8.dp))
                 Button(
                     onClick = {
-                        open = false
+                        close()
                         owner.add()
                     },
                     modifier = Modifier.fillMaxWidth().height(54.dp),
@@ -231,4 +327,5 @@ fun ServerPicker(client: Client, modifier: Modifier = Modifier) {
                 if (entry in owner.clients) NameServer(entry) { editing = null }
             }
         }
+    }
 }

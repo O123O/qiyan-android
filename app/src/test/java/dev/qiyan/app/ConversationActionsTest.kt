@@ -8,6 +8,20 @@ import org.junit.Test
 
 class ConversationActionsTest {
     @Test
+    fun serverPagesWrapInBothDirections() {
+        for (count in 2..8) {
+            for (current in 0 until count) {
+                val previous = serverPageIndex(current, 0, count)
+                val next = serverPageIndex(current, 2, count)
+                assertEquals(if (current == 0) count - 1 else current - 1, previous)
+                assertEquals(current, serverPageIndex(current, 1, count))
+                assertEquals(if (current == count - 1) 0 else current + 1, next)
+                assertEquals(current, serverPageIndex(next, 0, count))
+            }
+        }
+    }
+
+    @Test
     fun offlineSendExplainsDnsAndPreservesSpecificConnectionErrors() {
         assertEquals(
             "DNS lookup failed. Check your Wi-Fi or VPN.",
@@ -25,6 +39,19 @@ class ConversationActionsTest {
             .sessions()
             .single { it.worker }
             .copy(turn = "first")
+
+    @Test
+    fun restoreWorkerPositionAfterRepliesReorderTheList() {
+        val a = worker.copy(key = "worker:a", status = "idle")
+        val b = worker.copy(key = "worker:b", status = "working")
+        val position = ProjectPosition(a.key, 2, 35)
+        val reordered = listOf(a, b).projectWorkers()
+        assertEquals(3, position.resolve(reordered, hasAssistant = true))
+        assertEquals(2, position.resolve(reordered, hasAssistant = false))
+        assertEquals(2, position.resolve(listOf(b), hasAssistant = true))
+        assertEquals(0, ProjectPosition("heading", 1, 0).resolve(reordered, hasAssistant = false))
+        assertEquals(0, ProjectPosition("qiyan", 0, 0).resolve(reordered, hasAssistant = true))
+    }
 
     @Test
     fun workingWorkersLeadBeforeTheirFirstMessageAndStayInOrder() {

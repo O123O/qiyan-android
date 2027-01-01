@@ -385,8 +385,9 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                         val active = client.selected
-                                        val projectScroll = rememberLazyListState()
-                                        if (active == null) Conversations(client, projectScroll)
+                                        if (active == null) ServerPages(client) { page, current ->
+                                            Conversations(page, current)
+                                        }
                                         else
                                             key(active.key, active.mapping) {
                                                 SlideIn { Chat(client, active) }
@@ -437,22 +438,45 @@ private fun Status(status: String) {
 }
 
 @Composable
-private fun Conversations(client: Client, projectScroll: LazyListState) {
+private fun Conversations(client: Client, current: Boolean) {
+    fun active() = current && client.hosts.current === client
+    var servers by remember { mutableStateOf(false) }
+    if (current) ServerPicker(client, servers) { servers = false }
     var settings by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
-    if (settings) SettingsSheet(client) { settings = false }
+    if (current && settings) SettingsSheet(client) { settings = false }
     var search by remember { mutableStateOf(false) }
-    BackHandler(search) {
+    val sessions = client.sessions
+    val matches = remember(sessions, query) {
+        if (query.isEmpty()) sessions else sessions.filter {
+            it.title.contains(query, true) ||
+                it.project.contains(query, true) ||
+                it.provider.contains(query, true)
+        }
+    }
+    val workers = remember(matches) { matches.projectWorkers() }
+    val assistant = matches.firstOrNull { !it.worker }
+    val start = remember(client) { client.projectPosition }
+    val index = remember(client) { start?.resolve(workers, assistant != null) ?: 0 }
+    val projectScroll = rememberLazyListState(index, start?.offset ?: 0)
+    if (current) DisposableEffect(client, projectScroll) {
+        onDispose {
+            val first = projectScroll.firstVisibleItemIndex
+            val key = projectScroll.layoutInfo.visibleItemsInfo.firstOrNull { it.index == first }?.key
+            client.projectPosition = ProjectPosition(key as? String, first, projectScroll.firstVisibleItemScrollOffset)
+        }
+    }
+    BackHandler(current && search) {
         search = false
         query = ""
     }
-    SlideIn {
+    SlideIn(enabled = client.hosts.routes.size == 1) {
         Column(Modifier.fillMaxSize()) {
             Row(
                 Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.weight(1f)) { ServerPicker(client) }
+                Box(Modifier.weight(1f)) { ServerButton(client) { if (active()) servers = true } }
                 Spacer(Modifier.width(10.dp))
                 if (!client.resuming)
                     Status(
@@ -465,23 +489,32 @@ private fun Conversations(client: Client, projectScroll: LazyListState) {
                 Spacer(Modifier.width(4.dp))
                 IconButton(
                     onClick = {
-                        search = !search
-                        query = ""
+                        if (active()) {
+                            search = !search
+                            query = ""
+                        }
                     }
                 ) {
                     Icon(if (search) Icons.Default.Close else Icons.Default.Search, "Search")
                 }
-                IconButton(onClick = { settings = true }) {
+                IconButton(onClick = { if (active()) settings = true }) {
                     Glyph(Symbol.Settings, "Connection settings")
                 }
             }
-            Text(
-                "Conversations",
-                Modifier.padding(start = 20.dp, top = 8.dp, bottom = 18.dp),
-                fontSize = 31.sp,
-                letterSpacing = (-.9).sp,
-                fontWeight = FontWeight.Bold,
-            )
+            Row(
+                Modifier.fillMaxWidth().switchOnDoubleTap(client) { if (active()) servers = true }
+                    .padding(horizontal = 20.dp).padding(top = 8.dp, bottom = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Conversations",
+                    Modifier.weight(1f),
+                    fontSize = 31.sp,
+                    letterSpacing = (-.9).sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                ServerDots(client)
+            }
             androidx.compose.animation.AnimatedVisibility(search) {
                 val focus = remember { androidx.compose.ui.focus.FocusRequester() }
                 LaunchedEffect(Unit) { focus.requestFocus() }
@@ -495,63 +528,55 @@ private fun Conversations(client: Client, projectScroll: LazyListState) {
                     shape = CircleShape,
                 )
             }
-            val matches =
-                client.sessions.filter {
-                    it.title.contains(query, true) ||
-                        it.project.contains(query, true) ||
-                        it.provider.contains(query, true)
-                }
             LazyColumn(
-                state = projectScroll,
+                state = if (search) rememberLazyListState() else projectScroll,
+                modifier = Modifier.testTag("project-list"),
                 contentPadding =
                     PaddingValues(start = 18.dp, end = 18.dp, top = 6.dp, bottom = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                matches
-                    .firstOrNull { !it.worker }
-                    ?.let { assistant ->
-                        item(key = "qiyan") {
-                            Surface(
-                                onClick = { client.select(assistant) },
-                                shape = RoundedCornerShape(24.dp),
-                                color = navy,
-                                contentColor = Color.White,
-                            ) {
-                                Box {
-                                    Landscape(Modifier.matchParentSize())
-                                    Row(
-                                        Modifier.fillMaxWidth()
-                                            .padding(horizontal = 18.dp, vertical = 27.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
+                if (assistant != null) {
+                    item(key = "qiyan") {
+                        Surface(
+                            onClick = { if (active()) client.select(assistant) },
+                            shape = RoundedCornerShape(24.dp),
+                            color = navy,
+                            contentColor = Color.White,
+                        ) {
+                            Box {
+                                Landscape(Modifier.matchParentSize())
+                                Row(
+                                    Modifier.fillMaxWidth()
+                                        .padding(horizontal = 18.dp, vertical = 27.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Logo(52)
+                                    Column(Modifier.weight(1f).padding(start = 13.dp)) {
+                                        Text(
+                                            "QiYan",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 22.sp,
+                                            letterSpacing = (-.4).sp,
+                                        )
+                                        Text(
+                                            if (assistant.status == "working") "Working…"
+                                            else "Personal assistant",
+                                            color = Color(0xffd6e8fa),
+                                            fontSize = 14.sp,
+                                        )
+                                    }
+                                    Box(
+                                        Modifier.size(32.dp)
+                                            .background(Color.White.copy(.15f), CircleShape),
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        Logo(52)
-                                        Column(Modifier.weight(1f).padding(start = 13.dp)) {
-                                            Text(
-                                                "QiYan",
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 22.sp,
-                                                letterSpacing = (-.4).sp,
-                                            )
-                                            Text(
-                                                if (assistant.status == "working") "Working…"
-                                                else "Personal assistant",
-                                                color = Color(0xffd6e8fa),
-                                                fontSize = 14.sp,
-                                            )
-                                        }
-                                        Box(
-                                            Modifier.size(32.dp)
-                                                .background(Color.White.copy(.15f), CircleShape),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            Glyph(Symbol.Arrow, size = 18)
-                                        }
+                                        Glyph(Symbol.Arrow, size = 18)
                                     }
                                 }
                             }
                         }
                     }
-                val workers = matches.projectWorkers()
+                }
                 item(key = "heading") {
                     Row(
                         Modifier.fillMaxWidth().padding(start = 2.dp, top = 16.dp, bottom = 2.dp),
@@ -593,7 +618,7 @@ private fun Conversations(client: Client, projectScroll: LazyListState) {
                     }
                 items(workers, key = { it.key }) { session ->
                     Surface(
-                        onClick = { client.select(session) },
+                        onClick = { if (active()) client.select(session) },
                         shape = RoundedCornerShape(20.dp),
                         color = colors.surfaceContainer,
                         modifier = Modifier.animateItem(),
@@ -667,6 +692,8 @@ private fun Conversations(client: Client, projectScroll: LazyListState) {
 @Composable
 private fun Chat(client: Client, s: Session) {
     BackHandler { client.select(null) }
+    var servers by remember { mutableStateOf(false) }
+    ServerPicker(client, servers) { servers = false }
     val viewer = remember(client, s.key, s.mapping, client.readOnly) { Viewer(client, s) }
     FileActions(viewer, s)
     var goal by remember { mutableStateOf(false) }
@@ -702,7 +729,15 @@ private fun Chat(client: Client, s: Session) {
             confirmButton = { TextButton(onClick = { client.trace = null }) { Text("Close") } },
         )
     }
-    val scroll = rememberLazyListState()
+    // Restore only a row still in the in-memory page. Switching servers
+    // should never fetch older pages just to find a previous position.
+    val position = remember(client, s.key, s.mapping) {
+        client.chatPosition?.let { (id, offset) ->
+            val index = client.rows.asReversed().indexOfFirst { it.id == id }
+            if (index < 0) null else index to offset
+        }
+    }
+    val scroll = rememberLazyListState(position?.first ?: 0, position?.second ?: 0)
     val scope = rememberCoroutineScope()
     val nearBottom by remember {
         derivedStateOf {
@@ -712,14 +747,32 @@ private fun Chat(client: Client, s: Session) {
     val last by remember(client) { derivedStateOf { client.rows.lastOrNull()?.id } }
     // In reverse layout the previous first row is anchored by key. Even a single
     // frame can insert several rows, so remember whether the reader was following.
-    var follow by remember { mutableStateOf(true) }
+    var follow by remember { mutableStateOf(position == null) }
     LaunchedEffect(scroll) {
         scroll.interactionSource.interactions.collect {
             if (it is DragInteraction.Start) follow = false
         }
     }
     LaunchedEffect(nearBottom, scroll.isScrollInProgress) {
-        if (nearBottom && !scroll.isScrollInProgress) follow = true
+        // Switching servers clears the old timeline before Compose disposes
+        // it. Save the anchor when a scroll settles, while rows still exist.
+        if (!scroll.isScrollInProgress && client.hosts.current === client && s.matches(client.selected)) {
+            if (nearBottom) {
+                follow = true
+                client.chatPosition = null
+            } else {
+                // Layout can also change in place when switching Markdown modes.
+                snapshotFlow {
+                    val first = scroll.layoutInfo.visibleItemsInfo.firstOrNull {
+                        it.index == scroll.firstVisibleItemIndex
+                    }
+                    (first?.key as? String)?.let { it to scroll.firstVisibleItemScrollOffset }
+                }.collect { anchor ->
+                    if (anchor != null && client.hosts.current === client && s.matches(client.selected))
+                        client.chatPosition = anchor
+                }
+            }
+        }
     }
     LaunchedEffect(last) { if (follow) scroll.scrollToItem(0) }
     Column(Modifier.fillMaxSize()) {
@@ -731,7 +784,11 @@ private fun Chat(client: Client, s: Session) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
             }
             Avatar(s, 36)
-            Column(Modifier.weight(1f).padding(start = 10.dp)) {
+            Column(
+                Modifier.weight(1f).testTag("chat-heading")
+                    .switchOnDoubleTap(client) { servers = true }
+                    .padding(start = 10.dp)
+            ) {
                 Text(
                     s.title,
                     fontWeight = FontWeight.Bold,
@@ -744,8 +801,8 @@ private fun Chat(client: Client, s: Session) {
                     else if (client.showingCache && !client.online) "${client.name} · Cached · Reconnecting…"
                     else if (client.showingCache && !client.loading) "${client.name} · Cached · Refresh failed"
                     else if (client.showingCache) "${client.name} · Cached · Updating…"
-                    else if (client.lookupFailed) "Cannot resolve server name"
-                    else if (!client.online && !client.resuming) "Reconnecting…"
+                    else if (client.lookupFailed) "${client.name} · Cannot resolve server name"
+                    else if (!client.online && !client.resuming) "${client.name} · Reconnecting…"
                     else
                         listOf(client.name, s.status, s.model.ifBlank { s.provider }, s.effort)
                             .filter { it.isNotEmpty() }

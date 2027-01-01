@@ -14,7 +14,7 @@ The same APK works with every compatible QiYan server. You can pair without a Go
 
 ## Install
 
-[Download the signed APK and its checksum](https://github.com/O123O/qiyan-android/releases/tag/v0.7.12). Verify the download with `sha256sum -c QiYan-0.7.12.apk.sha256` from the directory containing both files. To verify the signing certificate, run `apksigner verify --print-certs QiYan-0.7.12.apk` and compare its SHA-256 fingerprint with the release notes.
+[Download the signed APK and its checksum](https://github.com/O123O/qiyan-android/releases/tag/v0.7.13). Verify the download with `sha256sum -c QiYan-0.7.13.apk.sha256` from the directory containing both files. To verify the signing certificate, run `apksigner verify --print-certs QiYan-0.7.13.apk` and compare its SHA-256 fingerprint with the release notes.
 
 To check your installed app version and build number, open **Connection settings** from the Conversations screen. The pairing screen also shows them before you link your first server.
 
@@ -39,6 +39,8 @@ For USB development, keep the server on loopback and run `adb reverse tcp:9520 t
 ## Use several servers
 
 Tap the colored server name on **Conversations** and choose **Link another server**. Pair with the next server through its Web UI. Use the same menu to switch, check connection status or edit a name and color with the pencil. Names and colors stay on this phone. An existing 0.4 pairing appears as **Server 1**.
+
+Swipe left or right on **Conversations** to cycle through linked servers in picker order. The last server wraps to the first and vice versa. With two servers, either direction switches to the other one. Double-tap the **Conversations** heading or the title of an open chat to see the server list. Swiping inside a chat leaves the server unchanged so you can scroll tables and code.
 
 Each server has its own access, chats, drafts, muted conversations, quiet hours and push preferences. Switching preserves in-memory drafts while the app or monitor is running. A server that loses its connection retries independently. You can keep using the others. **Disconnect** only removes the selected server. **Require unlock** and **Background monitoring** apply to all servers.
 

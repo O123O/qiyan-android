@@ -2,6 +2,12 @@
 
 The activity hosts Compose screens. The activity and the optional monitoring service share one application-owned client per server. Stopping the activity closes all paired sockets unless the user enabled monitoring. With monitoring enabled, the app unsubscribes from the hidden conversation and continues listening for status and alerts. Only the selected server streams chat history. The last owner disposes the clients. A configuration change preserves the current socket, scrollable data and in-memory drafts. Drafts and history do not survive process death.
 
+## Server switching
+
+With multiple pairings, the conversation list uses a three-page horizontal pager. The center page belongs to the current server. Each side previews the neighboring server's existing worker list or, for an open chat, its avatar, title and server name. The pager observes the settled page. Previewing a server adds no polling, connections or chat subscriptions. A completed swipe activates the destination through the same path as the picker. A canceled gesture leaves the active server and its subscriptions alone.
+
+Each client remembers the visible worker's key and scroll offset in memory so the list can restore its position after a reorder. Returning to an open chat can restore the reading position when the row is still in the recent page. Switching never fetches extra pages for scroll restoration.
+
 ## Connection and credentials
 
 Each pairing has a random UUID generated on the phone. The app uses it to select a client, a set of preferences and the destination of notification taps and replies. Each client owns its credentials, connection, conversation data and drafts. The original 0.4 pairing keeps its preference files and Keystore keys. A separate private index stores the active server, local names, colors and app-wide lock and monitoring choices.

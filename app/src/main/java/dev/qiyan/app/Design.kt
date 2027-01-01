@@ -321,7 +321,11 @@ fun StatusPill(status: String) {
 }
 
 @Composable
-fun SlideIn(content: @Composable () -> Unit) {
+fun SlideIn(enabled: Boolean = true, content: @Composable () -> Unit) {
+    if (!enabled) {
+        content()
+        return
+    }
     val position = remember { Animatable(0f) }
     LaunchedEffect(Unit) { position.animateTo(1f, tween(210, easing = LinearOutSlowInEasing)) }
     Box(

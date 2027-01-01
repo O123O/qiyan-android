@@ -18,6 +18,18 @@ internal fun List<Session>.projectWorkers(): List<Session> {
     return working + others.sortedByDescending { it.listTime }
 }
 
+// Match the LazyColumn keys. Replies can reorder hidden lists, so use
+// the old index only when the visible item no longer exists.
+internal data class ProjectPosition(val key: String?, val index: Int, val offset: Int) {
+    fun resolve(workers: List<Session>, hasAssistant: Boolean): Int {
+        val heading = if (hasAssistant) 1 else 0
+        if (key == "qiyan") return 0
+        if (key == "heading") return heading
+        val row = workers.indexOfFirst { it.key == key }
+        return if (row >= 0) heading + 1 + row else index.coerceAtMost(heading + workers.size)
+    }
+}
+
 internal fun Session.matches(current: Session?) =
     current != null && current.key == key && current.mapping == mapping
 

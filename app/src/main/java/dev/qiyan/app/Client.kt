@@ -95,6 +95,9 @@ class Client(private val app: QiYanApp, val route: String) {
     var sessions by mutableStateOf(emptyList<Session>())
         private set
 
+    internal var projectPosition: ProjectPosition? = null
+    internal var chatPosition: Pair<String, Int>? = null
+
     var selected by mutableStateOf<Session?>(null)
         private set
 
@@ -579,6 +582,7 @@ class Client(private val app: QiYanApp, val route: String) {
 
     fun select(session: Session?) {
         pendingOpen = null
+        chatPosition = null
         park()
         if (session != null) drafts.getOrPut(session.key) { EditorDraft() }
         selected = session
