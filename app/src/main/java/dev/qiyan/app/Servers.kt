@@ -3,7 +3,12 @@ package dev.qiyan.app
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Handler
 import androidx.compose.runtime.*
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
@@ -59,12 +64,13 @@ class QiYanApp : Application() {
 
     fun viewing(route: String, key: String): Boolean {
         val active = current ?: return false
-        return foreground && active.route == route && active.selected?.key == key
+        return foreground && active.route == route && active.selected?.key == key &&
+            active.activeSubscription != null
     }
 
     fun foreground(value: Boolean) {
         foreground = value
-        if (value) current?.becameVisible() else current?.presence()
+        current?.presence(interacted = value)
     }
 
     fun interact() {
@@ -83,6 +89,64 @@ class QiYanApp : Application() {
 
     internal fun canStream(client: Client) = hasScreen && current === client
 
+    internal val retries = mutableMapOf<String, RetrySchedule>()
+    private val path = NetworkChanges()
+    internal val networkRevision
+        get() = path.revision
+    private var networks: ConnectivityManager.NetworkCallback? = null
+    internal val canPauseRetries
+        get() = networks != null && !watching
+
+    // One passive listener for all pairings. Android also reports the current
+    // default network on registration, so clients compare it with their last attempt.
+    private fun observeNetwork() {
+        if (needsConnection == (networks != null)) return
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        if (!needsConnection) {
+            val old = networks ?: return
+            networks = null
+            manager.unregisterNetworkCallback(old)
+            return
+        }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private fun current() = networks === this && needsConnection
+
+            private fun wakeWaiting(network: Network) {
+                clients.forEach { it.networkAvailable(network.networkHandle) }
+            }
+
+            override fun onAvailable(network: Network) {
+                if (!current()) return
+                path.available(network.networkHandle)
+                wakeWaiting(network)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (!current()) return
+                var mask = 0
+                for (transport in NetworkCapabilities.TRANSPORT_CELLULAR..NetworkCapabilities.TRANSPORT_VPN)
+                    if (caps.hasTransport(transport)) mask = mask or (1 shl transport)
+                if (path.transports(network.networkHandle, mask)) wakeWaiting(network)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+                if (!current()) return
+                val routes = buildSet {
+                    properties.dnsServers.forEach { add("dns:" + it.hostAddress) }
+                    properties.routes.forEach { add("route:" + it) }
+                    properties.domains?.let { add("search:" + it) }
+                }
+                if (path.links(network.networkHandle, routes)) wakeWaiting(network)
+            }
+        }
+        try {
+            manager.registerDefaultNetworkCallback(callback, Handler(mainLooper))
+            networks = callback
+        } catch (_: RuntimeException) {
+            // Callback quota or system service failure. Keep timed retries instead.
+        }
+    }
+
     internal fun started(delta: Int, quickReturn: Boolean = false) {
         screens += delta
         reconcile(quickReturn)
@@ -90,6 +154,7 @@ class QiYanApp : Application() {
     }
 
     internal fun reconcile(quickReturn: Boolean = false) {
+        observeNetwork()
         clients.forEach { if (it.route in routes) it.updateTransport(quickReturn) }
     }
 
@@ -158,6 +223,7 @@ class QiYanApp : Application() {
         if (client !in clients) return
         val previous = current
         current = client
+        client.retryIfWaiting()
         if (previous !== client) {
             client.restoreRecent()
             if (previous != null && previous in clients) {
@@ -167,7 +233,7 @@ class QiYanApp : Application() {
             // A notification can change selection before the unlock callback
             // starts the screen. Leave each client's return window for started().
             if (needsConnection) reconcile()
-            if (foreground) client.becameVisible() else client.presence()
+            client.presence(interacted = foreground)
         }
         if (client.route in routes) index.edit { putString("active", client.route) }
         monitor?.refresh()
@@ -218,6 +284,7 @@ class QiYanApp : Application() {
         val id = client.route
         if (naming == client) naming = null
         recent.retain(id, emptyMap())
+        retries.remove(id)
         routes = routes - id
         index.edit {
             putString("routes", routes.joinToString(","))

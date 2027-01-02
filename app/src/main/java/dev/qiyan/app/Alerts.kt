@@ -69,12 +69,17 @@ class Alerts(private val app: QiYanApp, private val route: String) {
     var urgent by mutableStateOf(prefs.getBoolean("urgent", false))
         private set
 
+    internal val deliveryPending
+        get() = prefs.getBoolean("deliveryPending", false)
+
     fun delivery(mode: Delivery, important: Boolean = urgent) {
         delivery = mode
         urgent = important
         prefs.edit {
             putString("delivery", mode.wire)
             putBoolean("urgent", important)
+            // Enabling push later can publish an installation before the next hello.
+            putBoolean("deliveryPending", true)
         }
         if (mode == Delivery.Off) dismissDetails()
         app.client(route)?.connect()
@@ -176,6 +181,7 @@ class Alerts(private val app: QiYanApp, private val route: String) {
     }
 
     fun connected() {
+        if (deliveryPending) prefs.edit { remove("deliveryPending") }
         if (!prefs.contains("epoch"))
             prefs.edit { putString("epoch", UUID.randomUUID().toString()) }
     }

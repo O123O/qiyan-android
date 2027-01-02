@@ -281,6 +281,7 @@ internal fun ServerPicker(client: Client, open: Boolean, close: () -> Unit) {
                                             when {
                                                 entry.online -> "Online"
                                                 entry.resuming -> "Syncing…"
+                                                entry.retryPaused -> "Offline · Tap to retry"
                                                 entry.lookupFailed -> "Cannot resolve server name"
                                                 else -> "Reconnecting…"
                                             },

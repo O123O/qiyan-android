@@ -17,6 +17,10 @@ class FlowTest {
         ui.waitUntil(15000) { ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
     }
 
+    private fun socket(client: Client) =
+        Client::class.java.getDeclaredField("socket").apply { isAccessible = true }
+            .get(client) as WebSocket
+
     private fun tap(label: String) = ui.onNodeWithContentDescription(label).performClick()
 
     private var base = "http://127.0.0.1:18765"
@@ -710,6 +714,8 @@ class FlowTest {
     fun blockedSendExplainsWhyAndNeverQueuesTheDraft() {
         val inst = InstrumentationRegistry.getInstrumentation()
         val ctx = inst.targetContext
+        if (android.os.Build.VERSION.SDK_INT >= 33)
+            inst.uiAutomation.grantRuntimePermission(ctx.packageName, POST)
         if (android.os.Build.VERSION.SDK_INT >= 37)
             inst.uiAutomation.grantRuntimePermission(ctx.packageName, LOCAL)
         pair("control")
@@ -744,12 +750,31 @@ class FlowTest {
         // Drop the live socket with a longer backoff than the test timeout. Only
         // the Reconnect button can now restore the connection within the deadline.
         ui.runOnIdle {
-            val fields = Client::class.java
-            fields.getDeclaredField("backoff").apply { isAccessible = true }.setLong(client, 30)
-            val socket = fields.getDeclaredField("socket").apply { isAccessible = true }.get(client)
-            (socket as WebSocket).cancel()
+            val retries = client.hosts.retries.getValue(client.route)
+            repeat(5) { retries.failed(android.os.SystemClock.elapsedRealtime()) }
+            socket(client).cancel()
         }
         ui.waitUntil(5000) { !client.online }
+        ui.runOnIdle {
+            screen.stop()
+            screen.start()
+            assertTrue(client.hosts.retries.getValue(client.route).pending)
+            assertFalse(client.retryPaused)
+            val chat = client.selected!!
+            assertFalse(ctx.hosts.viewing(client.route, chat.key))
+            ctx.prefs("cloud", client.route).edit().putBoolean("optIn", true).apply()
+            postCloudAlert(
+                ctx.hosts, client.route, Credentials(ctx, client.route).identity()!!, null,
+                java.util.UUID.randomUUID().toString(),
+                Preview(chat.key, "turn-finished", "Offline reply", chat.mapping),
+            )
+        }
+        val manager = ctx.getSystemService(android.app.NotificationManager::class.java)
+        ui.waitUntil(5000) {
+            manager.activeNotifications.any {
+                it.id == CLOUD_ID && it.tag == "${client.route}/worker:mobile"
+            }
+        }
         tap("Send")
         ui.onNodeWithText("Offline. Check your connection or VPN.").assertIsDisplayed()
         ui.onNodeWithText("Reconnect").assertIsDisplayed().performClick()
@@ -891,6 +916,184 @@ class FlowTest {
             assertNull(client.selected)
             assertNotNull(client.error)
             client.disconnect()
+        }
+        awaitText("Link to QiYan")
+    }
+
+    @Test
+    fun pushRegistrationCannotConfirmAnOfflineDeliveryChange() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val ctx = inst.targetContext
+        if (android.os.Build.VERSION.SDK_INT >= 37)
+            inst.uiAutomation.grantRuntimePermission(ctx.packageName, LOCAL)
+        val id = pair("control")
+        val client = ctx.hosts.current!!
+        val screen = ui.activity.screen
+        ui.runOnIdle {
+            screen.stop()
+            client.alerts.delivery(Delivery.Phone)
+            assertTrue(client.alerts.deliveryPending)
+            assertFalse(client.push.needsSync(client.alerts.deliveryPending))
+            // Model a completed offline installation update without contacting Google.
+            val config = JSONObject()
+                .put("projectId", "test-project")
+                .put("senderId", "123")
+                .put("appId", "1:123:android:abc")
+                .put("apiKey", "A" + "x".repeat(38))
+            val cloud = ctx.prefs("cloud", client.route)
+            cloud.edit().putBoolean("optIn", true).putString("device", id)
+                .putString("config", config.toString()).putBoolean("pending", true).apply()
+            val enrolled = Push(ctx.hosts, client.route)
+            assertTrue(enrolled.enabled)
+            enrolled.report(true)
+            assertFalse(enrolled.needsSync())
+            assertTrue(enrolled.needsSync(client.alerts.deliveryPending))
+            cloud.edit().clear().apply()
+            screen.start()
+        }
+        ui.waitUntil(8000) { client.online && !client.alerts.deliveryPending }
+        ui.runOnIdle { client.disconnect() }
+        awaitText("Link to QiYan")
+    }
+
+    @Test
+    fun cancelledChallengeClosesOnlyTheStalledLogin() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val ctx = inst.targetContext
+        val app = ctx.hosts
+        if (android.os.Build.VERSION.SDK_INT >= 37)
+            inst.uiAutomation.grantRuntimePermission(ctx.packageName, LOCAL)
+        val pairing = pair("control")
+        val client = app.current!!
+        val prefs = ctx.prefs("connection", client.route)
+        val screen = ui.activity.screen
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 5000
+            prefs.edit().putString("origin", "http://127.0.0.1:" + server.localPort).apply()
+            ui.runOnIdle { client.connect() }
+            server.accept().use { stalled ->
+                stalled.soTimeout = 5000
+                val source = stalled.getInputStream().bufferedReader()
+                assertTrue(source.readLine().startsWith("POST /api/device/challenge "))
+                val length = generateSequence { source.readLine() }.takeWhile { it.isNotEmpty() }
+                    .toList().first { it.startsWith("Content-Length:", true) }
+                    .substringAfter(':').trim().toInt()
+                repeat(length) { assertNotEquals(-1, source.read()) }
+                prefs.edit().putString("origin", base).apply()
+                ui.runOnIdle {
+                    screen.stop()
+                    screen.start()
+                }
+                ui.waitUntil(8000) { client.online }
+                // A canceled blocking request must release its TCP connection.
+                assertEquals(-1, source.read())
+                ui.runOnIdle {
+                    assertTrue(client.online)
+                    assertEquals(pairing, Credentials(ctx, client.route).identity()!!.id)
+                    assertFalse(app.retries.getValue(client.route).pending)
+                    client.disconnect()
+                }
+            }
+        }
+        awaitText("Link to QiYan")
+    }
+
+    @Test
+    fun inactiveServerPausesWithoutInterruptingTheActiveWorker() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val ctx = inst.targetContext
+        val app = ctx.hosts
+        if (android.os.Build.VERSION.SDK_INT >= 37)
+            inst.uiAutomation.grantRuntimePermission(ctx.packageName, LOCAL)
+        pair("control", "Home")
+        val home = app.current!!
+        tap("Switch server")
+        ui.onNodeWithText("Link another server").performClick()
+        base = "http://127.0.0.1:18766"
+        pair("control", "Office")
+        val office = app.current!!
+        ui.onNodeWithText("mobile").performClick()
+        awaitText("Trace")
+        val subscription = office.activeSubscription!!
+        val originalSocket = ui.runOnIdle { socket(office) }
+        val prefs = ctx.prefs("connection", home.route)
+        val origin = home.server
+        // Refuse the hidden server's logins while the other server is live.
+        prefs.edit().putString("origin", "http://127.0.0.1:1").apply()
+        ui.runOnIdle { home.connect() }
+        ui.waitUntil(25000) { home.retryPaused }
+        val network = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+            .activeNetwork?.networkHandle
+        ui.runOnIdle {
+            if (network != null) home.networkAvailable(network)
+            app.reconcile()
+            assertTrue(home.retryPaused)
+            assertEquals(subscription, office.activeSubscription)
+            assertSame(originalSocket, socket(office))
+        }
+        val draft = "Still working " + java.util.UUID.randomUUID()
+        ui.onNodeWithTag("composer").performTextInput(draft)
+        tap("Send")
+        ui.waitUntil(8000) { office.rows.any { it.body == "All done. " + draft } }
+        assertEquals(subscription, office.activeSubscription)
+        val screen = ui.activity.screen
+        ui.runOnIdle {
+            screen.stop()
+            screen.start()
+            assertTrue(home.retryPaused)
+        }
+        ui.waitUntil(8000) { office.activeSubscription != null }
+        prefs.edit().putString("origin", origin).apply()
+        val restored = office.activeSubscription!!
+        val restoredSocket = ui.runOnIdle { socket(office) }
+        ui.runOnIdle {
+            val changed = (network ?: 0L) + 1
+            office.networkAvailable(changed)
+            home.networkAvailable(changed)
+            assertSame(restoredSocket, socket(office))
+        }
+        ui.waitUntil(8000) { home.online }
+        ui.runOnIdle { assertSame(restoredSocket, socket(office)) }
+        assertEquals(restored, office.activeSubscription)
+        assertFalse(home.retryPaused)
+        ui.runOnIdle {
+            // Prepare another outage without waiting through the same delays again.
+            val retries = app.retries.getValue(home.route)
+            repeat(4) { retries.failed(android.os.SystemClock.elapsedRealtime()) }
+            prefs.edit().putString("origin", "http://127.0.0.1:1").apply()
+            home.connect()
+        }
+        ui.waitUntil(5000) { home.retryPaused }
+        prefs.edit().putString("origin", origin).apply()
+        tap("Back")
+        tap("Switch server")
+        awaitText("Offline · Tap to retry")
+        ui.onNodeWithText("Home").performClick()
+        ui.waitUntil(8000) { app.current === home && home.online }
+        ui.runOnIdle {
+            // An unconfirmed opt-out must wake a paused server. The fixture
+            // accepts removals even though it has no Firebase sender.
+            app.activate(office)
+            val retries = app.retries.getValue(home.route)
+            repeat(4) { retries.failed(android.os.SystemClock.elapsedRealtime()) }
+            prefs.edit().putString("origin", "http://127.0.0.1:1").apply()
+            home.connect()
+        }
+        ui.waitUntil(5000) { home.retryPaused }
+        ui.runOnIdle {
+            home.push.stop()
+            home.syncPush()
+            assertTrue(home.push.needsRemoval())
+            assertFalse(home.retryPaused)
+            assertTrue(app.retries.getValue(home.route).pending)
+            prefs.edit().putString("origin", origin).apply()
+        }
+        ui.waitUntil(25000) { home.online && !home.push.needsSync() }
+        ui.runOnIdle {
+            assertSame(office, app.current)
+            home.disconnect()
+            assertFalse(home.route in app.retries)
+            office.disconnect()
         }
         awaitText("Link to QiYan")
     }

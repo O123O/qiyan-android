@@ -10,6 +10,11 @@ import java.security.*
 import java.security.spec.ECGenParameterSpec
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -69,8 +74,25 @@ private fun proof(alias: String, message: String): String {
     }
 }
 
+// A login makes sequential challenge and access requests. Cancel just its
+// current call, including when a stop races the handoff between the two.
+internal suspend fun <T> withLoginCalls(http: Call.Factory, login: (Call.Factory) -> T): T =
+    withContext(Dispatchers.IO) {
+        suspendCancellableCoroutine { result ->
+            val active = AtomicReference<Call?>()
+            result.invokeOnCancellation { active.get()?.cancel() }
+            val calls = Call.Factory { request ->
+                val call = http.newCall(request)
+                active.set(call)
+                result.context.ensureActive()
+                call
+            }
+            result.resumeWith(runCatching { login(calls) })
+        }
+    }
+
 private fun request(
-    http: OkHttpClient,
+    http: Call.Factory,
     origin: String,
     route: String,
     body: JSONObject,
@@ -138,7 +160,7 @@ class Credentials(context: Context, route: String = context.hosts.active()) {
     }
 
     // Null means that the owner has not yet confirmed this phone in the Web UI.
-    fun grant(http: OkHttpClient, identity: Identity): Grant? {
+    fun grant(http: Call.Factory, identity: Identity): Grant? {
         val (origin, id, alias) = identity
         val body = JSONObject().put("id", id)
         val result = request(http, origin, "challenge", body)

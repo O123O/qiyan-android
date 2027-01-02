@@ -63,7 +63,9 @@ class Client(private val app: QiYanApp, val route: String) {
     private var socketNetwork: Long? = null
     private var rendering: Job? = null
     private var handshake: Job? = null
-    private var backoff = 1L
+    private val retries by lazy { app.retries.getOrPut(route) { RetrySchedule() } }
+    internal var retryPaused by mutableStateOf(false)
+        private set
     private var token = ""
     private var authentication: Job? = null
     var fingerprint by mutableStateOf("")
@@ -311,6 +313,9 @@ class Client(private val app: QiYanApp, val route: String) {
         idleClose = null
         idleUntil = 0L
         if (!app.needsConnection) {
+            // Retain an outage across stops, but never carry old failures
+            // into the next session after leaving a healthy connection.
+            if (online) retries.reset()
             val brief = quickReturn && (online || resuming) && !suspended && socketNetwork != null
             // The server suppresses push for connected phones. Android can freeze
             // us before the delayed close, so disconnect push clients immediately.
@@ -330,28 +335,36 @@ class Client(private val app: QiYanApp, val route: String) {
                 return
             }
             if (!suspended) {
+                if (app.current !== this && !online && !resuming && !retries.pending &&
+                    (authentication?.isActive == true || handshake?.isActive == true)
+                ) retries.interrupted(now)
                 suspended = true
                 close()
                 if (brief) idleUntil = now + RETURN_WINDOW_MS
                 link = if (brief) Link.Resuming else Link.Retrying
                 StatusWidget.render(app)
             }
+        } else if (retries.pending) {
+            suspended = false
+            scheduleRetry(now)
         } else if (suspended && returning) {
             // Reuse the in-memory grant only for this short same-network return.
             // The server checks it on upgrade. A failed upgrade goes through login.
             suspended = false
-            backoff = 1
             openSocket()
         } else if (suspended || expired) {
-            backoff = 1
             connect()
         } else if (online && ((app.canStream(this) && selected != null) != streaming)) {
             subscribe()
         }
     }
 
-    fun connect() {
+    fun connect() = connect(networkHandle())
+
+    private fun connect(network: Long?) {
         if (!app.needsConnection || route !in app.routes) return
+        retries.started(network, app.networkRevision)
+        retryPaused = false
         suspended = false
         connectedAt = null
         close()
@@ -372,14 +385,15 @@ class Client(private val app: QiYanApp, val route: String) {
                             )
                         }
                 val grant =
-                    withContext(Dispatchers.IO) { vault.grant(http, identity) }
-                        ?: throw AccessDenied()
+                    withLoginCalls(http) { vault.grant(it, identity) } ?: throw AccessDenied()
                 authenticated(identity, grant)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: AccessDenied) {
+                ensureActive()
                 reject("Device access has ended. Pair again in Linked devices.")
             } catch (e: Exception) {
+                ensureActive()
                 // An address can change while a network stays connected. The existing
                 // reconnect cycle must resolve it afresh after an unsuccessful login.
                 (http.dns as? SessionDns)?.failed()
@@ -393,16 +407,46 @@ class Client(private val app: QiYanApp, val route: String) {
 
     private fun retry() {
         if (suspended || !app.needsConnection) return
-        connectedAt?.let { if (android.os.SystemClock.elapsedRealtime() - it >= 30000) backoff = 1 }
-        link = Link.Retrying
+        val now = android.os.SystemClock.elapsedRealtime()
+        retries.failed(now, stable = connectedAt?.let { now - it >= 30_000L } == true)
+        scheduleRetry(now)
         alerts.service?.refresh()
         StatusWidget.render(app)
+    }
+
+    private fun scheduleRetry(now: Long) {
+        reconnect?.cancel()
+        // A change may have happened during sign-in or while we were stopped.
+        val network = networkHandle()
+        if (retries.changedNetwork(network, app.networkRevision)) return connect(network)
+        val canPause = app.canPauseRetries && !push.needsSync(alerts.deliveryPending)
+        val wait = retries.remaining(now, app.canStream(this), canPause)
+        link = Link.Retrying
+        retryPaused = wait == null
+        if (wait == null) return
+        if (wait == 0L) return connect(network)
         reconnect = clientScope.launch {
-            val seconds = backoff.coerceAtMost(if (app.visible(this@Client)) 30L else 300L)
-            delay(seconds * 1000 + kotlin.random.Random.nextLong(seconds * 200))
-            backoff = (seconds * 2).coerceAtMost(300)
+            delay(wait)
             connect()
         }
+    }
+
+    // A token rotation can arrive after an inactive server has already paused.
+    internal fun pushStateChanged() {
+        if (app.needsConnection && route in app.routes && retries.pending)
+            scheduleRetry(android.os.SystemClock.elapsedRealtime())
+    }
+
+    internal fun networkAvailable(network: Long) {
+        if (route in app.routes && retries.pending && retries.changedNetwork(network, app.networkRevision))
+            connect(network)
+    }
+
+    internal fun retryIfWaiting() {
+        if (route !in app.routes || !retries.pending) return
+        // A notification may select a server before the screen is unlocked.
+        retries.reset()
+        if (app.needsConnection) connect()
     }
 
     private var previewBytes = false
@@ -413,15 +457,6 @@ class Client(private val app: QiYanApp, val route: String) {
 
     private var heartbeat: Job? = null
     private var pendingInteraction = false
-
-    internal fun becameVisible() {
-        // A hidden server may be waiting minutes. Leave active logins and sockets alone.
-        if (backoff > 30 && reconnect?.isActive == true) {
-            backoff = 1
-            connect()
-        }
-        presence(true)
-    }
 
     fun presence(interacted: Boolean = false) {
         val visible = app.visible(this)
@@ -451,6 +486,7 @@ class Client(private val app: QiYanApp, val route: String) {
     private fun openSocket() {
         val reusingGrant = resuming
         socketNetwork = networkHandle()
+        retries.started(socketNetwork, app.networkRevision)
         val delivery = JSONObject().put("mode", alerts.delivery.wire).put("urgent", alerts.urgent)
         val cursor = alerts.cursor
         val previews = alerts.previews
@@ -655,7 +691,7 @@ class Client(private val app: QiYanApp, val route: String) {
                 link = Link.Online
                 // Registration callbacks switch from offline work to this client
                 // once online. Reconcile after that handoff so a rotation can't slip past it.
-                if (justConnected && pushAvailable && (push.enabled || push.needsRemoval()))
+                if (justConnected && ((pushAvailable && push.enabled) || push.needsRemoval()))
                     syncPush(onWelcome = true)
                 val next = e.getJSONArray("conversations").sessions()
                 val mappings = next.associate { it.key to it.mapping }
@@ -771,7 +807,6 @@ class Client(private val app: QiYanApp, val route: String) {
     fun changePreviews(value: Boolean) {
         alerts.previews(value)
         if (push.enabled) {
-            push.pending()
             // Use the existing grant even if the UI stops during the next handshake.
             syncPush()
         }
@@ -779,7 +814,12 @@ class Client(private val app: QiYanApp, val route: String) {
     }
 
     fun syncPush(onWelcome: Boolean = false) {
-        if (!pushAvailable || token.isEmpty()) return
+        if (!onWelcome) {
+            if (push.enabled) push.pending()
+            pushStateChanged()
+        }
+        // A server can clear a saved registration even with its sender disabled.
+        if ((!pushAvailable && !push.needsRemoval()) || token.isEmpty()) return
         if (pushUpdating) {
             if (!onWelcome) pendingPush = PendingPush.Settings
             else if (pendingPush == PendingPush.None) pendingPush = PendingPush.Welcome
@@ -787,7 +827,7 @@ class Client(private val app: QiYanApp, val route: String) {
         }
         val identity = vault.identity() ?: return
         val update = app.pushUpdate(route, identity) ?: return
-        if (onWelcome && update.confirmedBy(confirmedPush)) return
+        if (onWelcome && !push.needsSync() && update.confirmedBy(confirmedPush)) return
         confirmedPush = null
         val access = token
         val current = generation
@@ -802,6 +842,7 @@ class Client(private val app: QiYanApp, val route: String) {
                 if (app.pushUpdate(route, identity) == update) {
                     if (ok && access == token && update.fid != null) confirmedPush = update
                     push.report(ok)
+                    pushStateChanged()
                 }
                 if (pendingPush != PendingPush.None) {
                     val pending = pendingPush

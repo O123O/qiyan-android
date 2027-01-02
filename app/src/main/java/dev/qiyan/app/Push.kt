@@ -207,6 +207,7 @@ class Push(private val app: QiYanApp, private val route: String) {
             putString("config", options.encode())
             putString("attempt", attempt)
             putBoolean("optIn", true)
+            putBoolean("pending", true)
         }
         registering[route] = attempt
         message = "Setting up Google notifications…"
@@ -225,6 +226,7 @@ class Push(private val app: QiYanApp, private val route: String) {
                     result.fold({ registered(app, route, it, attempt) }) {
                         val active = app.client(route)?.push ?: this
                         active.stop()
+                        app.client(route)?.pushStateChanged()
                         active.message =
                             "Registration failed. Check server settings, Google Play services and network access."
                     }
@@ -262,12 +264,19 @@ class Push(private val app: QiYanApp, private val route: String) {
 
     fun needsRemoval() = prefs.getBoolean("remove", false)
 
+    internal fun needsSync(deliveryPending: Boolean = false) =
+        needsRemoval() || prefs.getBoolean("pending", false) || (enabled && deliveryPending)
+
     fun pending() {
+        prefs.edit { putBoolean("pending", true) }
         message = "Waiting for the server to confirm notification settings."
     }
 
     fun report(success: Boolean) {
-        if (success && !enabled) prefs.edit { remove("remove") }
+        if (success) prefs.edit {
+            remove("pending")
+            if (!enabled) remove("remove")
+        }
         message =
             if (!success) "Unable to update the server. Reconnect and try again."
             else if (enabled) "Ready for background alerts" else ""
@@ -283,7 +292,10 @@ private fun registered(context: Context, route: String, fid: String, attempt: St
     val identity = vault.identity() ?: return
     if (prefs.getString("attempt", null) != attempt || prefs.config(identity.id) == null) return
     if (prefs.getString("fid", null) == fid) return
-    prefs.edit { putString("fid", fid) }
+    prefs.edit {
+        putString("fid", fid)
+        putBoolean("pending", true)
+    }
     val client = app.client(route)
     if (client != null && client.online) return client.syncPush()
 
@@ -291,6 +303,7 @@ private fun registered(context: Context, route: String, fid: String, attempt: St
     // A later foreground connection will reconcile saved settings if the server is unreachable.
     val update = app.pushUpdate(route, identity) ?: return
     registrationWorker.execute {
+        var confirmed = false
         runCatching {
             val paired = registrationHttp.withCertificate(identity.certificate)
             update.refreshOffline(
@@ -298,8 +311,13 @@ private fun registered(context: Context, route: String, fid: String, attempt: St
                     if (app.client(route)?.online == true) null else app.pushUpdate(route, identity)
                 },
                 authenticate = { vault.grant(paired, identity) },
-                send = { update.publish(app, identity, paired, it) },
+                send = { confirmed = update.publish(app, identity, paired, it) },
             )
+        }
+        android.os.Handler(app.mainLooper).post {
+            if (app.pushUpdate(route, identity) != update) return@post
+            if (confirmed) prefs.edit { remove("pending") }
+            app.client(route)?.pushStateChanged()
         }
     }
 }

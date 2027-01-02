@@ -14,7 +14,7 @@ The same APK works with every compatible QiYan server. You can pair without a Go
 
 ## Install
 
-[Download the signed APK and its checksum](https://github.com/O123O/qiyan-android/releases/tag/v0.7.14). Verify the download with `sha256sum -c QiYan-0.7.14.apk.sha256` from the directory containing both files. To verify the signing certificate, run `apksigner verify --print-certs QiYan-0.7.14.apk` and compare its SHA-256 fingerprint with the release notes.
+[Download the signed APK and its checksum](https://github.com/O123O/qiyan-android/releases/tag/v0.7.15). Verify the download with `sha256sum -c QiYan-0.7.15.apk.sha256` from the directory containing both files. To verify the signing certificate, run `apksigner verify --print-certs QiYan-0.7.15.apk` and compare its SHA-256 fingerprint with the release notes.
 
 To check your installed app version and build number, open **Connection settings** from the Conversations screen. The pairing screen also shows them before you link your first server.
 
@@ -42,7 +42,11 @@ Tap the colored server name on **Conversations** and choose **Link another serve
 
 Swipe left or right on **Conversations** to cycle through linked servers in picker order. The last server wraps to the first and vice versa. With two servers, either direction switches to the other one. Double-tap the **Conversations** heading or the title of an open chat to see the server list. Swiping inside a chat leaves the server unchanged so you can scroll tables and code.
 
-Each server has its own access, chats, drafts, muted conversations, quiet hours and push preferences. Switching preserves in-memory drafts while the app or monitor is running. A server that loses its connection retries independently. You can keep using the others. **Disconnect** only removes the selected server. **Require unlock** and **Background monitoring** apply to all servers.
+Each server has its own access, chats, drafts, muted conversations, quiet hours and push preferences. Switching preserves in-memory drafts while the app or monitor is running. **Disconnect** only removes the selected server. **Require unlock** and **Background monitoring** apply to all servers.
+
+The selected server keeps retrying if it loses its connection. With monitoring off, other servers normally pause after five failed attempts to save battery. While the app is open, they keep retrying if they have a pending Google push registration, removal or notification settings change, or if Android cannot report network changes.
+
+Select a paused server to retry immediately. Network changes can also trigger a retry, including switching a VPN from cellular to Wi-Fi. If only the server restarts, it can stay paused until you select it.
 
 For simultaneous Google push, update all servers to support notification routing and configure the same Firebase Android app on each. Enable push separately for each server. If they use different Firebase apps, choose one for push and use background monitoring for the others. When several servers are linked, QiYan ignores older pushes without a server identifier.
 
